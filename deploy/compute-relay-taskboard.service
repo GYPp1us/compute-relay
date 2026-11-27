@@ -1,0 +1,20 @@
+[Unit]
+Description=Compute Relay Task Board
+After=network-online.target compute-relay.service
+
+[Service]
+User=compute-taskboard
+Group=compute-taskboard
+WorkingDirectory=/opt/compute-relay-taskboard/current
+EnvironmentFile=/etc/compute-relay-taskboard/board.env
+ExecStart=/usr/bin/python3 -m taskboard.server
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/compute-relay-taskboard
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

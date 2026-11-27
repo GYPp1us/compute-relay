@@ -1,0 +1,17 @@
+[Unit]
+Description=Dedicated Compute Relay task board worker
+After=compute-relay.service compute-relay-taskboard.service docker.service
+Requires=docker.service compute-relay-taskboard.service
+
+[Service]
+User=compute-task-worker
+Group=compute-task-worker
+WorkingDirectory=/opt/compute-relay-taskboard/current
+EnvironmentFile=/etc/compute-relay-taskboard/worker.env
+ExecStart=/usr/bin/python3 /opt/compute-relay-taskboard/current/agent.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

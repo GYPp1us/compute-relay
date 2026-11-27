@@ -1,5 +1,49 @@
 # compute-relay
 
+## Task board in this fork
+
+**交给你了** is a small task board at [folio-protocol.arcol.site/tasks](https://folio-protocol.arcol.site/tasks/). Friends open an invitation link and submit Markdown, attachments such as a ZIP, or a GitHub PR/Issue. Each submission returns a separate link for reading its progress and downloading its delivery. The owner link opens the task list and allows updates, delivery and compute runs.
+
+The board stores tasks in SQLite and attachments on disk. It runs as a separate service alongside the coordinator. A task can have several independently published progress updates, deliveries or relay runs.
+
+### Run on LA
+
+The installer uses the existing coordinator at `127.0.0.1:8787`, its token file, the existing Nginx site, and a locally available Docker image.
+
+~~~sh
+sudo docker pull python:3.12-slim
+sudo bash deploy/install-taskboard-la.sh "$(git rev-parse --short=12 HEAD)"
+sudo python3 deploy/taskboard-links.py > taskboard-access.html
+~~~
+
+Save the access file outside the checkout and share only its invitation link. The owner link's fragment contains the board token for your Agent. It grants access to all tasks and to the dedicated worker. The downstream task links give read access only to their individual tasks. Links stay valid while the board secret is in use.
+
+### Agent API
+
+Use `https://folio-protocol.arcol.site/tasks/api` as the base and send `Authorization: Bearer <token>` with all API requests. Write actions accept JSON except for raw attachment uploads.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /tasks` | List tasks (owner token) |
+| `POST /tasks` | Submit `{"title":"", "body":"Markdown", "github":"", "files":[]}` (invite or owner). Supply any of body, GitHub URL or file IDs. |
+| `GET /tasks/{id}` | Read the task, progress, runs and delivery (task or owner token). Add `?after={version}` to wait up to 20 seconds for a change. |
+| `POST /uploads?name=package.zip` | Upload the raw file body (invite or owner), returning its file ID. Each file can be up to 64 MiB. |
+| `GET /tasks/{id}/files/{file_id}` | Download an input or published file. The owner can also download staged results. |
+| `POST /tasks/{id}/inputs` | Attach uploaded files using `{"files":["file_id"]}` (owner). Use this to stage a GitHub checkout as a ZIP if needed. |
+| `POST /tasks/{id}/updates` | Publish progress `{"state":"working","body":"Running tests"}` or delivery `{"kind":"delivery","body":"Done","files":[]}` (owner). |
+| `GET /compute` | Check whether the configured worker is online (owner). |
+| `POST /tasks/{id}/runs` | Send `{"command":"python build.py","timeout":300}` to the dedicated worker (owner). Read results from the task's `runs`. |
+
+Progress states are `waiting`, `working`, `reply` and `delivered`. They can be set in any order. A delivery can be Markdown, files, or both. Use file IDs from uploads or a run's staged results to publish them.
+
+The LA worker starts a disposable container without outbound networking. It expands a single ZIP into `/work/project`, the default working directory, and keeps raw attachments in `/work/inputs`. Multiple ZIPs get separate directories inside `/work/project`. Task Markdown is available in `/work/TASK.md`, and the GitHub reference in `/work/GITHUB.txt` when supplied. Write files to `/work/results` to stage them for delivery. The first worker uses a Python image and is limited to one CPU, 512 MiB RAM and 128 MiB combined input files per run. The installer accepts another locally available image as its second argument. Use an image that provides a POSIX shell.
+
+Commands are started by the owner or a trusted Agent. They receive the task input files inside the container. The worker's relay and task board credentials stay outside that container. When the relay's in-memory job record is lost, the board keeps its history and shows the run as awaiting verification.
+
+For local development, set `TASKBOARD_SECRET` to a random value of at least 32 characters and run `python -m taskboard.server`. Visit `http://127.0.0.1:8790/tasks/`. The local owner token is HMAC-SHA256 using that secret and the string `owner:` as the message, encoded as lowercase hex.
+
+---
+
 A tiny self-hosted **distributed compute task runner**. Run one coordinator on a
 host with a public domain; enroll worker machines **you own or are authorized to
 manage** (your own boxes, friends' HPC rigs they've agreed to lend). Workers pull

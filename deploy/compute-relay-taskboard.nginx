@@ -1,0 +1,13 @@
+location = /tasks { return 308 /tasks/; }
+
+location ^~ /tasks/ {
+    proxy_pass http://127.0.0.1:8790;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_read_timeout 50s;
+    proxy_request_buffering off;
+    client_max_body_size 64m;
+    access_log off;
+}

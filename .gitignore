@@ -2,3 +2,4 @@ relay-tokens.json
 __pycache__/
 *.pyc
 /tmp/
+taskboard-data/
