@@ -25,6 +25,7 @@ KEY = re.compile(r"[0-9a-f]{32}")
 GITHUB = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/[0-9]+(?:[?#][^\s]*)?")
 STATES = {"waiting", "working", "reply", "delivered"}
 SUBMIT_ROLES = ("owner", "invite", "agent")
+MAX_STORAGE = 1024 * 1024 * 1024
 MAX_FILES = 12
 MAX_BODY = 256 * 1024
 ACTIVE_RUNS = ("submitting", "pending", "running")
@@ -213,6 +214,9 @@ class Board:
                 raise Problem(507, "服务器剩余磁盘空间不足")
             with self.db() as db:
                 db.execute("BEGIN IMMEDIATE")
+                used = db.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0]
+                if used + size > MAX_STORAGE:
+                    raise Problem(507, "任务板剩余附件空间不足（总配额 1 GiB）")
                 if run and db.execute("SELECT COUNT(*) FROM files WHERE run_id=?", (run_id,)).fetchone()[0] >= MAX_FILES:
                     raise Problem(400, "每次运行最多保留 12 个附件")
                 db.execute("""INSERT INTO files(id, name, size, scope, task_id, run_id, created)

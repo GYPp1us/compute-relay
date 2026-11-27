@@ -36,7 +36,7 @@ Use `https://folio-protocol.arcol.site/tasks/api` as the base and send `Authoriz
 | `GET /tasks` | List tasks (owner token) |
 | `POST /tasks` | Submit `{"title":"", "body":"Markdown", "github":"", "files":[]}` (Agent, invite or owner). Supply any of body, GitHub URL or file IDs. |
 | `GET /tasks/{id}` | Read the task, progress, runs and delivery (task or owner token). Add `?after={version}` to wait up to 20 seconds for a change. |
-| `POST /uploads?name=package.zip` | Stream a raw file with `Content-Length` (Agent, invite or owner), returning its file ID. Attachment capacity follows available disk space. |
+| `POST /uploads?name=package.zip` | Stream a raw file with `Content-Length` (Agent, invite or owner), returning its file ID. Attachments share the board's 1 GiB total storage budget. |
 | `GET /tasks/{id}/files/{file_id}` | Download an input or published file. The owner can also download staged results. |
 | `GET /tasks/{id}/files/{file_id}/link` | Get a short-lived URL for a browser download with the same attachment access rules. |
 | `POST /tasks/{id}/inputs` | Attach uploaded files using `{"files":["file_id"]}` (owner). Use this to stage a GitHub checkout as a ZIP if needed. |

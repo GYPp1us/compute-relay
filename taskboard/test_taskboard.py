@@ -60,6 +60,12 @@ class TaskBoardTest(unittest.TestCase):
     def file(self, token, name, content):
         return self.request("uploads?name=" + name, token, content, status=201)["id"]
 
+    def test_uploads_share_one_storage_budget(self):
+        with patch("taskboard.server.MAX_STORAGE", 8):
+            self.file(self.invite, "first.zip", b"12345")
+            self.request("uploads?name=second.zip", self.board.token("agent"), b"6789", status=507)
+            self.file(self.owner, "last.txt", b"678")
+
     def test_agent_registers_with_its_access_file_and_download_ticket(self):
         access_file = self.board.root / "access.html"
         token = self.board.token("agent")
