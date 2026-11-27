@@ -16,19 +16,29 @@ sudo bash deploy/install-taskboard-la.sh "$(git rev-parse --short=12 HEAD)"
 sudo python3 deploy/taskboard-links.py > taskboard-access.html
 ~~~
 
-Save the access file outside the checkout and share only its invitation link. The owner link's fragment contains the board token for your Agent. It grants access to all tasks and to the dedicated worker. The downstream task links give read access only to their individual tasks. Links stay valid while the board secret is in use.
+Save the access file outside the checkout and share only its invitation link. It also contains the Agent registration token, which can create tasks and upload their attachments. The owner token grants access to all tasks and to the dedicated worker. The downstream task links give read access only to their individual tasks. Links stay valid while the board secret is in use.
 
 ### Agent API
+
+Register a task from the checkout with:
+
+~~~sh
+python -m taskboard.client register --title "Review this change" --github "https://github.com/example/project/pull/42"
+python -m taskboard.client register --title "Build the project" --markdown-file README.md --file package.zip
+~~~
+
+The command reads the Agent token from `compute-relay-access.html` alongside the checkout, or from the file passed with `--access-file`. Agents on other machines can use `TASKBOARD_AGENT_TOKEN`. The command prints the new task ID and a scoped task link. New tasks start in the waiting state.
 
 Use `https://folio-protocol.arcol.site/tasks/api` as the base and send `Authorization: Bearer <token>` with all API requests. Write actions accept JSON except for raw attachment uploads.
 
 | Method and path | Purpose |
 | --- | --- |
 | `GET /tasks` | List tasks (owner token) |
-| `POST /tasks` | Submit `{"title":"", "body":"Markdown", "github":"", "files":[]}` (invite or owner). Supply any of body, GitHub URL or file IDs. |
+| `POST /tasks` | Submit `{"title":"", "body":"Markdown", "github":"", "files":[]}` (Agent, invite or owner). Supply any of body, GitHub URL or file IDs. |
 | `GET /tasks/{id}` | Read the task, progress, runs and delivery (task or owner token). Add `?after={version}` to wait up to 20 seconds for a change. |
-| `POST /uploads?name=package.zip` | Upload the raw file body (invite or owner), returning its file ID. Each file can be up to 64 MiB. |
+| `POST /uploads?name=package.zip` | Stream a raw file with `Content-Length` (Agent, invite or owner), returning its file ID. Attachment capacity follows available disk space. |
 | `GET /tasks/{id}/files/{file_id}` | Download an input or published file. The owner can also download staged results. |
+| `GET /tasks/{id}/files/{file_id}/link` | Get a short-lived URL for a browser download with the same attachment access rules. |
 | `POST /tasks/{id}/inputs` | Attach uploaded files using `{"files":["file_id"]}` (owner). Use this to stage a GitHub checkout as a ZIP if needed. |
 | `POST /tasks/{id}/updates` | Publish progress `{"state":"working","body":"Running tests"}` or delivery `{"kind":"delivery","body":"Done","files":[]}` (owner). |
 | `GET /compute` | Check whether the configured worker is online (owner). |

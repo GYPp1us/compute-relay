@@ -9,9 +9,11 @@ from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from taskboard.client import register
 from taskboard.server import Board, Handler
 from taskboard.worker import expand_zip
 
@@ -46,7 +48,8 @@ class TaskBoardTest(unittest.TestCase):
             body = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         try:
-            conn.request("GET" if body is None else "POST", "/tasks/api/" + path, body, headers)
+            destination = path if path.startswith("/") else "/tasks/api/" + path
+            conn.request("GET" if body is None else "POST", destination, body, headers)
             response = conn.getresponse()
             content = response.read()
             self.assertEqual(response.status, status, content)
@@ -56,6 +59,30 @@ class TaskBoardTest(unittest.TestCase):
 
     def file(self, token, name, content):
         return self.request("uploads?name=" + name, token, content, status=201)["id"]
+
+    def test_agent_registers_with_its_access_file_and_download_ticket(self):
+        access_file = self.board.root / "access.html"
+        token = self.board.token("agent")
+        url = f"http://127.0.0.1:{self.port}/tasks"
+        access_file.write_text(f'<meta name="taskboard-url" content="{url}">'
+                               f'<meta name="taskboard-agent-token" content="{token}">', encoding="utf-8")
+        attachment = self.board.root / "project.zip"
+        attachment.write_bytes(b"agent attachment")
+        args = SimpleNamespace(url=url, access_file=access_file, markdown="# Task", markdown_file=None,
+                               github="", file=[attachment], title="Agent submission")
+        with patch.dict(os.environ, {"TASKBOARD_AGENT_TOKEN": ""}):
+            created = register(args)
+        task = "tasks/" + created["id"]
+        viewer = urlsplit(created["share_url"]).fragment.split("=", 1)[1]
+        self.request("tasks", token, status=403)
+        self.request(task + "/updates", token, {"body": "cannot edit"}, status=403)
+        view = self.request(task, viewer)
+        self.assertEqual(view["state"], "waiting")
+        self.assertEqual(view["body"], "# Task")
+        path = task + "/files/" + view["files"][0]["id"]
+        ticket = self.request(path + "/link", viewer)["url"]
+        self.assertEqual(self.request(ticket, raw=True), b"agent attachment")
+        self.request(ticket + "0", status=401)
 
     def test_invite_upload_progress_and_delivery_permissions(self):
         self.request("tasks", status=401)

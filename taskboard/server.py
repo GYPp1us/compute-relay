@@ -1,4 +1,5 @@
 """Task board for compute-relay. Run with python -m taskboard.server."""
+import errno
 import hashlib
 import hmac
 import json
@@ -23,8 +24,7 @@ BASE = "/tasks/"
 KEY = re.compile(r"[0-9a-f]{32}")
 GITHUB = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/[0-9]+(?:[?#][^\s]*)?")
 STATES = {"waiting", "working", "reply", "delivered"}
-MAX_FILE = 64 * 1024 * 1024
-MAX_STORAGE = 1024 * 1024 * 1024
+SUBMIT_ROLES = ("owner", "invite", "agent")
 MAX_FILES = 12
 MAX_BODY = 256 * 1024
 ACTIVE_RUNS = ("submitting", "pending", "running")
@@ -97,6 +97,8 @@ class Board:
         self.target = os.environ.get("TASKBOARD_TARGET", "taskboard-la")
         self.worker = os.environ.get("TASKBOARD_WORKER", "/opt/compute-relay-taskboard/current/taskboard/worker.py")
         self.changed = threading.Condition()
+        self.upload_lock = threading.Lock()
+        self.active_uploads = set()
         with self.db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
@@ -119,7 +121,7 @@ class Board:
         return bool(supplied and supplied.isascii() and hmac.compare_digest(supplied, self.token(role, ident)))
 
     def role(self, supplied, task_id=""):
-        for role in ("owner", "invite"):
+        for role in SUBMIT_ROLES:
             if self.matches(supplied, role):
                 return role
         if task_id and self.matches(supplied, "view", task_id):
@@ -193,30 +195,40 @@ class Board:
         if (not name or name in (".", "..") or len(name) > 180 or "/" in name or "\\" in name
                 or any(ord(c) < 32 or ord(c) == 127 for c in name)):
             raise Problem(400, "附件名无效")
-        if not 0 < size <= MAX_FILE:
-            raise Problem(413, "附件必须介于 1 字节和 64 MiB 之间")
+        if size <= 0:
+            raise Problem(400, "附件不能为空")
         ident = secrets.token_hex(16)
         task_id, run_id = (run["task_id"], run["id"]) if run else (None, None)
         now = time.time()
-        with self.db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            expired = db.execute(
-                "SELECT id FROM files WHERE (task_id IS NULL OR ready=0) AND created<?",
-                (now - 86400,)).fetchall()
-            db.executemany("DELETE FROM files WHERE id=?", [(row["id"],) for row in expired])
-            used = db.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0]
-            if used + size > MAX_STORAGE:
-                raise Problem(507, "附件存储已满")
-            if run and db.execute("SELECT COUNT(*) FROM files WHERE run_id=?", (run_id,)).fetchone()[0] >= MAX_FILES:
-                raise Problem(400, "每次运行最多保留 12 个附件")
-            db.execute("""INSERT INTO files(id, name, size, scope, task_id, run_id, created)
-                          VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                       (ident, name, size, scope, task_id, run_id, now))
-        for row in expired:
-            (self.files / row["id"]).unlink(missing_ok=True)
+        with self.upload_lock:
+            with self.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                expired = [row["id"] for row in db.execute(
+                    "SELECT id FROM files WHERE (task_id IS NULL OR ready=0) AND created<?",
+                    (now - 86400,)) if row["id"] not in self.active_uploads]
+                db.executemany("DELETE FROM files WHERE id=?", [(item,) for item in expired])
+            for item in expired:
+                (self.files / item).unlink(missing_ok=True)
+            if size > shutil.disk_usage(self.files).free:
+                raise Problem(507, "服务器剩余磁盘空间不足")
+            with self.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if run and db.execute("SELECT COUNT(*) FROM files WHERE run_id=?", (run_id,)).fetchone()[0] >= MAX_FILES:
+                    raise Problem(400, "每次运行最多保留 12 个附件")
+                db.execute("""INSERT INTO files(id, name, size, scope, task_id, run_id, created)
+                              VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                           (ident, name, size, scope, task_id, run_id, now))
+            self.active_uploads.add(ident)
         path = self.files / ident
         try:
             with path.open("xb") as out:
+                # Reserve the space up front when the filesystem supports it.
+                if hasattr(os, "posix_fallocate"):
+                    try:
+                        os.posix_fallocate(out.fileno(), 0, size)
+                    except OSError as exc:
+                        if exc.errno not in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL):
+                            raise
                 while size:
                     block = stream.read(min(size, 256 * 1024))
                     if not block:
@@ -224,14 +236,19 @@ class Board:
                     out.write(block)
                     size -= len(block)
             with self.db() as db:
-                db.execute("UPDATE files SET ready=1 WHERE id=?", (ident,))
+                db.execute("UPDATE files SET ready=1, created=? WHERE id=?", (time.time(), ident))
                 if task_id:
                     self.touch(db, task_id)
-        except Exception:
+        except Exception as exc:
             path.unlink(missing_ok=True)
             with self.db() as db:
                 db.execute("DELETE FROM files WHERE id=?", (ident,))
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                raise Problem(507, "服务器剩余磁盘空间不足") from None
             raise
+        finally:
+            with self.upload_lock:
+                self.active_uploads.discard(ident)
         if task_id:
             self.notify()
         return {"id": ident, "name": name}
@@ -474,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
         })
         self.wfile.write(content)
 
-    def download(self, task_id, file_id, owner=False, input_only=False):
+    def attachment(self, task_id, file_id, owner=False, input_only=False):
         board = self.server.board
         with board.db() as db:
             row = db.execute("SELECT * FROM files WHERE id=? AND task_id=? AND ready=1",
@@ -482,6 +499,11 @@ class Handler(BaseHTTPRequestHandler):
         if (not row or (input_only and (row["update_id"] or row["run_id"]))
                 or (not owner and row["run_id"] and not row["update_id"])):
             raise Problem(404, "找不到这份附件")
+        return row
+
+    def download(self, task_id, file_id, owner=False, input_only=False):
+        row = self.attachment(task_id, file_id, owner, input_only)
+        board = self.server.board
         with (board.files / row["id"]).open("rb") as src:
             name = quote(row["name"], safe="")
             self.response(200, "application/octet-stream", row["size"],
@@ -511,6 +533,14 @@ class Handler(BaseHTTPRequestHandler):
         if get and path in (["board.css"], ["board.js"]):
             mime = "text/css" if path[0].endswith(".css") else "text/javascript"
             return self.asset(path[0], mime + "; charset=utf-8")
+        if get and len(path) == 3 and path[0] == "download" and all(KEY.fullmatch(part) for part in path[1:]):
+            task_id, file_id = path[1:]
+            expires = qs.get("expires", [""])[0]
+            ticket = qs.get("ticket", [""])[0]
+            if (not re.fullmatch(r"[0-9]{1,12}", expires) or int(expires) < time.time()
+                    or not board.matches(ticket, "download", f"{task_id}:{file_id}:{expires}")):
+                raise Problem(401, "下载链接无效或已过期")
+            return self.download(task_id, file_id, owner=True)
         if len(path) < 2 or path[0] != "api":
             raise Problem(404, "找不到页面")
         route = path[1]
@@ -533,7 +563,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"role": role, **({"invite_url": board.link("invite")} if owner else {})})
         if get and path[1:] == ["compute"] and owner:
             return self.reply(200, board.compute())
-        if not get and path[1:] == ["uploads"] and role in ("owner", "invite"):
+        if not get and path[1:] == ["uploads"] and role in SUBMIT_ROLES:
             return self.reply(201, board.upload(self.rfile, self.length(), qs.get("name", [""])[0], role))
         if path[1:] == ["tasks"]:
             if get and owner:
@@ -541,7 +571,7 @@ class Handler(BaseHTTPRequestHandler):
                     tasks = [dict(row) for row in db.execute(
                         "SELECT id,title,state,note,created,updated FROM tasks ORDER BY updated DESC, id")]
                 return self.reply(200, {"tasks": tasks})
-            if not get and role in ("owner", "invite"):
+            if not get and role in SUBMIT_ROLES:
                 return self.reply(201, board.create(self.data(), role))
         if task_id and role in ("owner", "view"):
             if get and len(path) == 3:
@@ -551,6 +581,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, board.detail(task_id, owner))
             if get and len(path) == 5 and path[3] == "files" and KEY.fullmatch(path[4]):
                 return self.download(task_id, path[4], owner)
+            if get and len(path) == 6 and path[3] == "files" and KEY.fullmatch(path[4]) and path[5] == "link":
+                file_id = path[4]
+                self.attachment(task_id, file_id, owner)
+                expiry = int(time.time()) + 600
+                ticket = board.token("download", f"{task_id}:{file_id}:{expiry}")
+                return self.reply(200, {"url": f"{BASE}download/{task_id}/{file_id}?expires={expiry}&ticket={ticket}"})
             if not get and owner and path[3:] == ["updates"]:
                 return self.reply(201, board.update(task_id, self.data()))
             if not get and owner and path[3:] == ["inputs"]:

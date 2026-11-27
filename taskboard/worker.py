@@ -19,7 +19,6 @@ CONFIG = Path("/etc/compute-relay-taskboard/worker.json")
 RUNS = Path("/var/lib/compute-relay-taskboard-worker/runs")
 INSTALLED_WORKER = "/opt/compute-relay-taskboard/current/taskboard/worker.py"
 CONTAINER_USER = 65534
-MAX_FILE = 64 * 1024 * 1024
 MAX_INPUT = 128 * 1024 * 1024
 MAX_EXPANDED = 192 * 1024 * 1024
 
@@ -144,8 +143,8 @@ def collect(path, url, token):
             info = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 continue
-            if count >= 12 or not 0 < info.st_size <= MAX_FILE:
-                raise ValueError("Results must contain at most 12 files of 1 byte to 64 MiB each")
+            if count >= 12 or info.st_size <= 0:
+                raise ValueError("Results must contain at most 12 nonempty files")
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             with os.fdopen(fd, "rb") as data, board_request(
                     url, token, "/files?" + urlencode({"name": name}), data, info.st_size) as result:

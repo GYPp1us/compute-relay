@@ -10,13 +10,14 @@ const storage = {
   get(key) { try { return sessionStorage.getItem("tasks:" + key); } catch { return null; } },
   set(key, value) { try { sessionStorage.setItem("tasks:" + key, value); } catch { /* tab storage disabled */ } },
 };
-let token = incoming || storage.get("owner") || storage.get(taskId || "invite") || "";
+let token = incoming || storage.get("owner") ||
+  (taskId ? storage.get(taskId) : storage.get("invite") || storage.get("agent")) || "";
 let current;
 let toastTimer;
 if (incoming) history.replaceState(null, "", location.pathname + location.search);
 
 const states = {
-  waiting: ["◷", "待接手"], working: ["◉", "进行中"], reply: ["◆", "等反馈"], delivered: ["✓", "已交付"],
+  waiting: ["◷", "等待启动"], working: ["◉", "进行中"], reply: ["◆", "等反馈"], delivered: ["✓", "已交付"],
   submitting: ["◷", "正在提交"], pending: ["◷", "等待节点"], running: ["◉", "运行中"],
   done: ["✓", "运行结束"], error: ["!", "运行失败"], unknown: ["?", "状态待核对"],
 };
@@ -164,7 +165,7 @@ function showNew(owner) {
     '<input name="title" maxlength="180" placeholder="给任务起个名字"></label>' +
     '<label>说明 <span class="hint">支持 Markdown</span><textarea class="long" name="body" maxlength="100000" placeholder="说说你想做什么"></textarea></label>' +
     '<label>GitHub PR 或 Issue<input type="url" name="github" maxlength="2048" placeholder="https://github.com/…"></label>' +
-    '<label class="file-field">任务包或附件<input name="files" type="file" multiple><span class="hint">每个文件最多 64 MiB</span></label>' +
+    '<label class="file-field">任务包或附件<input name="files" type="file" multiple></label>' +
     '<p class="fail" role="alert" hidden></p><div class="buttons"><button type="submit" class="button primary">提交任务</button>' +
     (owner ? '<a class="button" href="/tasks/">返回列表</a>' : "") + "</div></form></section>";
   action(document.querySelector("#create"), async form => {
@@ -215,15 +216,13 @@ function files(items) {
 async function download(button) {
   button.disabled = true;
   try {
-    const response = await api("tasks/" + taskId + "/files/" + button.dataset.file);
-    const url = URL.createObjectURL(await response.blob());
+    const { url } = await json("tasks/" + taskId + "/files/" + button.dataset.file + "/link");
     const link = document.createElement("a");
     link.href = url;
     link.download = button.dataset.name;
     document.body.append(link);
     link.click();
     link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 30000);
   } catch (error) { notice(error.message); }
   finally { button.disabled = false; }
 }
