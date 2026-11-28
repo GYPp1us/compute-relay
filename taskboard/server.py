@@ -23,7 +23,7 @@ WEB = Path(__file__).with_name("web")
 BASE = "/tasks/"
 KEY = re.compile(r"[0-9a-f]{32}")
 GITHUB = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/[0-9]+(?:[?#][^\s]*)?")
-STATES = {"waiting", "working", "reply", "delivered"}
+STATES = {"waiting", "working", "reply", "completed"}
 SUBMIT_ROLES = ("owner", "invite", "agent")
 MAX_STORAGE = 1024 * 1024 * 1024
 MAX_FILES = 12
@@ -32,6 +32,7 @@ ACTIVE_RUNS = ("submitting", "pending", "running")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, github TEXT NOT NULL,
+    public_title TEXT NOT NULL DEFAULT '',
     state TEXT NOT NULL DEFAULT 'waiting', note TEXT NOT NULL DEFAULT '',
     created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL DEFAULT 1
 );
@@ -103,6 +104,8 @@ class Board:
         with self.db() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            if "public_title" not in {column["name"] for column in db.execute("PRAGMA table_info(tasks)")}:
+                db.execute("ALTER TABLE tasks ADD COLUMN public_title TEXT NOT NULL DEFAULT ''")
             for pending in db.execute("SELECT id, task_id FROM runs WHERE state='submitting'").fetchall():
                 db.execute("UPDATE runs SET state='unknown' WHERE id=?", (pending["id"],))
                 self.touch(db, pending["task_id"])
@@ -121,17 +124,22 @@ class Board:
     def matches(self, supplied, role, ident=""):
         return bool(supplied and supplied.isascii() and hmac.compare_digest(supplied, self.token(role, ident)))
 
-    def role(self, supplied, task_id=""):
+    def role(self, supplied):
         for role in SUBMIT_ROLES:
             if self.matches(supplied, role):
                 return role
-        if task_id and self.matches(supplied, "view", task_id):
-            return "view"
         return ""
 
-    def link(self, role, task_id=""):
-        path = f"/t/{task_id}" if task_id else "/"
-        return f"{self.public}{path}#token={self.token(role, task_id)}"
+    def link(self, role):
+        page = "manage" if role == "owner" else "new"
+        return f"{self.public}/{page}#token={self.token(role)}"
+
+    def progress_link(self, task_id):
+        return f"{self.public}/t/{task_id}"
+
+    @staticmethod
+    def progress_state(value):
+        return "completed" if value == "delivered" else value
 
     def notify(self):
         with self.changed:
@@ -154,7 +162,8 @@ class Board:
 
     @staticmethod
     def files_for(db, task_id):
-        return db.execute("SELECT * FROM files WHERE task_id=? AND ready=1 ORDER BY created, id", (task_id,))
+        return db.execute("""SELECT * FROM files WHERE task_id=? AND ready=1
+                             AND update_id IS NULL AND run_id IS NULL ORDER BY created, id""", (task_id,))
 
     @staticmethod
     def file_info(row):
@@ -168,38 +177,41 @@ class Board:
         with self.changed:
             return self.changed.wait_for(changed, timeout=20)
 
-    def detail(self, task_id, owner):
+    def progress_history(self, db, task_id):
+        return [dict(row, state=self.progress_state(row["state"])) for row in db.execute(
+            "SELECT id,state,body,created FROM updates WHERE task_id=? AND kind='progress' ORDER BY id DESC",
+            (task_id,))]
+
+    def progress(self, task_id):
+        with self.db() as db:
+            db.execute("BEGIN")
+            task = self.task(db, task_id)
+            updates = self.progress_history(db, task_id)
+        latest = updates[0] if updates else None
+        return {"title": task["public_title"] or "任务进度", "state": self.progress_state(task["state"]),
+                "updated": latest["created"] if latest else task["created"],
+                "updates": updates, "share_url": self.progress_link(task_id)}
+
+    def detail(self, task_id):
         with self.db() as db:
             db.execute("BEGIN")
             task = dict(self.task(db, task_id))
-            task["files"] = []
-            task["updates"] = [dict(row, files=[]) for row in db.execute(
-                "SELECT * FROM updates WHERE task_id=? ORDER BY id DESC", (task_id,))]
-            entries = {row["id"]: row for row in task["updates"]}
-            fields = "*" if owner else "id, target, state, exit_code, created"
-            task["runs"] = [dict(row, files=[]) for row in db.execute(
-                f"SELECT {fields} FROM runs WHERE task_id=? ORDER BY created DESC", (task_id,))]
-            runs = {row["id"]: row for row in task["runs"]}
-            for row in self.files_for(db, task_id):
-                if row["update_id"]:
-                    entries[row["update_id"]]["files"].append(self.file_info(row))
-                elif row["run_id"]:
-                    if owner:
-                        runs[row["run_id"]]["files"].append(self.file_info(row))
-                else:
-                    task["files"].append(self.file_info(row))
-        task["share_url"] = self.link("view", task_id)
-        task["can_edit"] = owner
+            task["state"] = self.progress_state(task["state"])
+            task.pop("note")
+            task["files"] = [self.file_info(row) for row in self.files_for(db, task_id)]
+            task["updates"] = self.progress_history(db, task_id)
+            task["runs"] = [dict(row) for row in db.execute(
+                "SELECT * FROM runs WHERE task_id=? ORDER BY created DESC", (task_id,))]
+        task["share_url"] = self.progress_link(task_id)
         return task
 
-    def upload(self, stream, size, name, scope, run=None):
+    def upload(self, stream, size, name, scope):
         if (not name or name in (".", "..") or len(name) > 180 or "/" in name or "\\" in name
                 or any(ord(c) < 32 or ord(c) == 127 for c in name)):
             raise Problem(400, "附件名无效")
         if size <= 0:
             raise Problem(400, "附件不能为空")
         ident = secrets.token_hex(16)
-        task_id, run_id = (run["task_id"], run["id"]) if run else (None, None)
         now = time.time()
         with self.upload_lock:
             with self.db() as db:
@@ -217,11 +229,8 @@ class Board:
                 used = db.execute("SELECT COALESCE(SUM(size), 0) FROM files").fetchone()[0]
                 if used + size > MAX_STORAGE:
                     raise Problem(507, "任务板剩余附件空间不足（总配额 1 GiB）")
-                if run and db.execute("SELECT COUNT(*) FROM files WHERE run_id=?", (run_id,)).fetchone()[0] >= MAX_FILES:
-                    raise Problem(400, "每次运行最多保留 12 个附件")
-                db.execute("""INSERT INTO files(id, name, size, scope, task_id, run_id, created)
-                              VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                           (ident, name, size, scope, task_id, run_id, now))
+                db.execute("INSERT INTO files(id, name, size, scope, created) VALUES (?, ?, ?, ?, ?)",
+                           (ident, name, size, scope, now))
             self.active_uploads.add(ident)
         path = self.files / ident
         try:
@@ -241,8 +250,6 @@ class Board:
                     size -= len(block)
             with self.db() as db:
                 db.execute("UPDATE files SET ready=1, created=? WHERE id=?", (time.time(), ident))
-                if task_id:
-                    self.touch(db, task_id)
         except Exception as exc:
             path.unlink(missing_ok=True)
             with self.db() as db:
@@ -253,22 +260,18 @@ class Board:
         finally:
             with self.upload_lock:
                 self.active_uploads.discard(ident)
-        if task_id:
-            self.notify()
         return {"id": ident, "name": name}
 
-    def attach(self, db, ids, scope, task_id, update_id=None):
+    def attach(self, db, ids, scope, task_id):
         for ident in ids:
             row = db.execute("SELECT * FROM files WHERE id=? AND ready=1", (ident,)).fetchone()
-            staged = row and row["task_id"] is None and row["scope"] == scope
-            run_output = (row and update_id and row["task_id"] == task_id
-                          and row["run_id"] and row["update_id"] is None)
-            if not (staged or run_output):
+            if not row or row["task_id"] is not None or row["scope"] != scope:
                 raise Problem(400, "附件已使用或不存在")
-            db.execute("UPDATE files SET task_id=?, update_id=? WHERE id=?", (task_id, update_id, ident))
+            db.execute("UPDATE files SET task_id=? WHERE id=?", (task_id, ident))
 
     def create(self, data, scope):
         title = field(data, "title", 180)
+        public_title = title
         body = field(data, "body", 100_000)
         github = field(data, "github", 2048)
         ids = file_ids(data)
@@ -284,33 +287,29 @@ class Board:
                 if not title and ids:
                     row = db.execute("SELECT name FROM files WHERE id=?", (ids[0],)).fetchone()
                     title = row["name"] if row else ""
-            db.execute("INSERT INTO tasks(id, title, body, github, created, updated) VALUES (?, ?, ?, ?, ?, ?)",
-                       (ident, title or "新任务", body, github, now, now))
+            db.execute("""INSERT INTO tasks(id, title, public_title, body, github, created, updated)
+                          VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                       (ident, title or "新任务", public_title, body, github, now, now))
             self.attach(db, ids, scope, ident)
         self.notify()
-        return {"id": ident, "share_url": self.link("view", ident)}
+        return {"id": ident, "share_url": self.progress_link(ident)}
 
     def update(self, task_id, data):
         kind = field(data, "kind", 20) or "progress"
         state = field(data, "state", 20)
         body = field(data, "body", 100_000)
-        ids = file_ids(data)
-        if kind not in ("progress", "delivery") or (state and state not in STATES):
+        if kind != "progress" or (state and state not in STATES):
             raise Problem(400, "进度类型或状态无效")
-        if kind == "delivery" and not (body or ids):
-            raise Problem(400, "请填写交付说明或添加附件")
-        if kind == "progress" and (ids or not (body or state)):
+        if file_ids(data) or not (body or state):
             raise Problem(400, "请选择状态或填写进度")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             previous = self.task(db, task_id)
-            state = state or ("delivered" if kind == "delivery" else previous["state"])
+            state = state or self.progress_state(previous["state"])
             update_id = db.execute(
                 "INSERT INTO updates(task_id, kind, state, body, created) VALUES (?,?,?,?,?)",
                 (task_id, kind, state, body, time.time())).lastrowid
-            self.attach(db, ids, "owner", task_id, update_id)
-            note = first_line(body) or ("已发布附件" if ids else "")
-            self.touch(db, task_id, state, note)
+            self.touch(db, task_id, state, first_line(body))
         self.notify()
         return {"id": update_id}
 
@@ -495,18 +494,18 @@ class Handler(BaseHTTPRequestHandler):
         })
         self.wfile.write(content)
 
-    def attachment(self, task_id, file_id, owner=False, input_only=False):
+    def attachment(self, task_id, file_id):
         board = self.server.board
         with board.db() as db:
-            row = db.execute("SELECT * FROM files WHERE id=? AND task_id=? AND ready=1",
+            row = db.execute("""SELECT * FROM files WHERE id=? AND task_id=? AND ready=1
+                                AND update_id IS NULL AND run_id IS NULL""",
                              (file_id, task_id)).fetchone()
-        if (not row or (input_only and (row["update_id"] or row["run_id"]))
-                or (not owner and row["run_id"] and not row["update_id"])):
+        if not row:
             raise Problem(404, "找不到这份附件")
         return row
 
-    def download(self, task_id, file_id, owner=False, input_only=False):
-        row = self.attachment(task_id, file_id, owner, input_only)
+    def download(self, task_id, file_id):
+        row = self.attachment(task_id, file_id)
         board = self.server.board
         with (board.files / row["id"]).open("rb") as src:
             name = quote(row["name"], safe="")
@@ -532,7 +531,8 @@ class Handler(BaseHTTPRequestHandler):
         if get and path == ["healthz"]:
             self.reply(200, {"ok": True})
             return
-        if get and (path in ([""], ["new"]) or (len(path) == 2 and path[0] == "t" and KEY.fullmatch(path[1]))):
+        if get and (path in ([""], ["new"], ["manage"]) or
+                    (len(path) == 2 and path[0] in ("t", "manage") and KEY.fullmatch(path[1]))):
             return self.asset("index.html", "text/html; charset=utf-8")
         if get and path in (["board.css"], ["board.js"]):
             mime = "text/css" if path[0].endswith(".css") else "text/javascript"
@@ -544,21 +544,20 @@ class Handler(BaseHTTPRequestHandler):
             if (not re.fullmatch(r"[0-9]{1,12}", expires) or int(expires) < time.time()
                     or not board.matches(ticket, "download", f"{task_id}:{file_id}:{expires}")):
                 raise Problem(401, "下载链接无效或已过期")
-            return self.download(task_id, file_id, owner=True)
+            return self.download(task_id, file_id)
         if len(path) < 2 or path[0] != "api":
             raise Problem(404, "找不到页面")
         route = path[1]
         task_id = path[2] if route == "tasks" and len(path) >= 3 and KEY.fullmatch(path[2]) else ""
-        role = board.role(token, task_id)
+        if get and route == "progress" and len(path) == 3 and KEY.fullmatch(path[2]):
+            return self.reply(200, board.progress(path[2]))
+        role = board.role(token)
         if route == "runs" and 3 <= len(path) <= 5 and KEY.fullmatch(path[2]):
             run = board.execution(token, path[2])
             if get and len(path) == 3:
                 return self.reply(200, board.manifest(run))
-            if path[3:] == ["files"] and not get:
-                return self.reply(201, board.upload(self.rfile, self.length(),
-                                  qs.get("name", [""])[0], "run", run))
             if get and len(path) == 5 and path[3] == "files" and KEY.fullmatch(path[4]):
-                return self.download(run["task_id"], path[4], input_only=True)
+                return self.download(run["task_id"], path[4])
             raise Problem(404, "找不到运行接口")
         if not role:
             raise Problem(401, "请打开带访问令牌的任务链接")
@@ -572,22 +571,25 @@ class Handler(BaseHTTPRequestHandler):
         if path[1:] == ["tasks"]:
             if get and owner:
                 with board.db() as db:
-                    tasks = [dict(row) for row in db.execute(
-                        "SELECT id,title,state,note,created,updated FROM tasks ORDER BY updated DESC, id")]
+                    tasks = [dict(row, state=board.progress_state(row["state"]), note=first_line(row["note"] or ""))
+                             for row in db.execute("""SELECT id,title,state,created,updated,
+                               (SELECT body FROM updates WHERE task_id=tasks.id AND kind='progress'
+                                ORDER BY id DESC LIMIT 1) AS note
+                               FROM tasks ORDER BY updated DESC, id""")]
                 return self.reply(200, {"tasks": tasks})
             if not get and role in SUBMIT_ROLES:
                 return self.reply(201, board.create(self.data(), role))
-        if task_id and role in ("owner", "view"):
+        if task_id and owner:
             if get and len(path) == 3:
                 after = qs.get("after", [""])[0]
                 if re.fullmatch(r"[0-9]{1,15}", after) and not board.wait(task_id, int(after)):
                     return self.reply(204)
-                return self.reply(200, board.detail(task_id, owner))
+                return self.reply(200, board.detail(task_id))
             if get and len(path) == 5 and path[3] == "files" and KEY.fullmatch(path[4]):
-                return self.download(task_id, path[4], owner)
+                return self.download(task_id, path[4])
             if get and len(path) == 6 and path[3] == "files" and KEY.fullmatch(path[4]) and path[5] == "link":
                 file_id = path[4]
-                self.attachment(task_id, file_id, owner)
+                self.attachment(task_id, file_id)
                 expiry = int(time.time()) + 600
                 ticket = board.token("download", f"{task_id}:{file_id}:{expiry}")
                 return self.reply(200, {"url": f"{BASE}download/{task_id}/{file_id}?expires={expiry}&ticket={ticket}"})

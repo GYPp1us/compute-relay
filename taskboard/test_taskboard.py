@@ -79,47 +79,49 @@ class TaskBoardTest(unittest.TestCase):
         with patch.dict(os.environ, {"TASKBOARD_AGENT_TOKEN": ""}):
             created = register(args)
         task = "tasks/" + created["id"]
-        viewer = urlsplit(created["share_url"]).fragment.split("=", 1)[1]
+        self.assertEqual(urlsplit(created["share_url"]).fragment, "")
         self.request("tasks", token, status=403)
         self.request(task + "/updates", token, {"body": "cannot edit"}, status=403)
-        view = self.request(task, viewer)
+        view = self.request("progress/" + created["id"])
         self.assertEqual(view["state"], "waiting")
-        self.assertEqual(view["body"], "# Task")
-        path = task + "/files/" + view["files"][0]["id"]
-        ticket = self.request(path + "/link", viewer)["url"]
+        self.assertEqual(view["title"], "Agent submission")
+        self.assertNotIn("body", view)
+        self.assertNotIn("files", view)
+        private = self.request(task, self.owner)
+        path = task + "/files/" + private["files"][0]["id"]
+        self.request(path, status=401)
+        self.request(path + "/link", token, status=403)
+        ticket = self.request(path + "/link", self.owner)["url"]
         self.assertEqual(self.request(ticket, raw=True), b"agent attachment")
         self.request(ticket + "0", status=401)
 
-    def test_invite_upload_progress_and_delivery_permissions(self):
+    def test_invite_upload_and_public_progress(self):
         self.request("tasks", status=401)
         self.request("tasks", self.invite, status=403)
         input_id = self.file(self.invite, "project.zip", b"package bytes")
         created = self.request("tasks", self.invite, {"files": [input_id]}, status=201)
-        url = urlsplit(created["share_url"])
-        viewer = url.fragment.split("=", 1)[1]
         task = "tasks/" + created["id"]
-        initial = self.request(task, viewer)
+        progress = "progress/" + created["id"]
+        initial = self.request(task, self.owner)
         self.assertEqual(initial["title"], "project.zip")
-        self.assertEqual(self.request(task + "/files/" + input_id, viewer, raw=True), b"package bytes")
-        self.request(task + "/updates", viewer, {"body": "blocked"}, status=403)
+        self.assertEqual(self.request(progress)["title"], "任务进度")
+        self.assertEqual(self.request(task + "/files/" + input_id, self.owner, raw=True), b"package bytes")
+        self.request(task + "/updates", body={"body": "blocked"}, status=401)
         with ThreadPoolExecutor() as pool:
-            future = pool.submit(self.request, task + "?after=" + str(initial["version"]), viewer)
+            future = pool.submit(self.request, task + "?after=" + str(initial["version"]), self.owner)
             self.request(task + "/updates", self.owner, {"state": "working", "body": "**building**"}, status=201)
-            self.assertEqual(future.result(timeout=4)["note"], "**building**")
+            self.assertEqual(future.result(timeout=4)["updates"][0]["body"], "**building**")
+        self.assertEqual(self.request(progress)["updates"][0]["body"], "**building**")
         self.request("tasks", self.invite, {"files": [input_id]}, status=400)
         self.assertEqual(len(self.request("tasks", self.owner)["tasks"]), 1)
-        output_id = self.file(self.owner, "build.txt", b"finished")
-        self.request(task + "/updates", self.owner, {"kind": "delivery", "files": [output_id]}, status=201)
-        self.assertEqual(self.request(task, viewer)["state"], "delivered")
-        self.assertEqual(self.request(task + "/files/" + output_id, viewer, raw=True), b"finished")
+        self.request(task + "/updates", self.owner, {"kind": "delivery", "body": "blocked"}, status=400)
+        self.request(task + "/updates", self.owner, {"state": "completed"}, status=201)
+        self.assertEqual(self.request(progress)["state"], "completed")
 
     def test_url_only_and_run_scoped_staging(self):
         one = self.request("tasks", self.invite, {"github": "https://github.com/example/demo/issues/2"}, status=201)
-        two = self.request("tasks", self.invite, {"body": "Markdown only"}, status=201)
         task = "tasks/" + one["id"]
-        other = "tasks/" + two["id"]
-        viewer = urlsplit(one["share_url"]).fragment.split("=", 1)[1]
-        self.request(other, viewer, status=401)
+        self.assertNotIn("github", self.request("progress/" + one["id"]))
         self.request(task + "/runs", self.owner, {"command": "echo test"}, status=409)
         upload = self.file(self.owner, "sources.zip", b"repo snapshot")
         self.request(task + "/inputs", self.owner, {"files": [upload]}, status=201)
@@ -139,13 +141,20 @@ class TaskBoardTest(unittest.TestCase):
         self.request(run_path, self.owner, status=401)
         manifest = self.request(run_path, self.worker_token)
         self.assertEqual(manifest["files"][0]["id"], upload)
-        result = self.request(run_path + "/files?name=result.txt", self.worker_token, b"result", status=201)["id"]
-        self.request(task + "/files/" + result, viewer, status=404)
-        self.request(other + "/updates", self.owner, {"kind": "delivery", "files": [result]}, status=400)
-        self.request(task + "/updates", self.owner, {"kind": "delivery", "files": [result]}, status=201)
-        self.assertEqual(self.request(task + "/files/" + result, viewer, raw=True), b"result")
-        self.assertNotIn("command", self.request(task, viewer)["runs"][0])
-        self.assertEqual(Board().detail(one["id"], False)["state"], "delivered")
+        self.assertEqual(self.request(run_path + "/files/" + upload, self.worker_token, raw=True), b"repo snapshot")
+        self.request(run_path + "/files?name=result.txt", self.worker_token, b"result", status=404)
+        self.assertNotIn("runs", self.request("progress/" + one["id"]))
+        staged = self.file(self.owner, "legacy-output.txt", b"legacy bytes")
+        with self.board.db() as db:
+            event = db.execute("""INSERT INTO updates(task_id,kind,state,body,created)
+                                  VALUES (?, 'delivery', 'delivered', 'legacy text', 0)""", (one["id"],)).lastrowid
+            db.execute("UPDATE files SET task_id=?,update_id=? WHERE id=?", (one["id"], event, staged))
+            db.execute("UPDATE tasks SET state='delivered',note='legacy text' WHERE id=?", (one["id"],))
+        self.assertEqual(self.request("progress/" + one["id"])["updates"], [])
+        self.assertEqual(Board().detail(one["id"])["state"], "completed")
+        self.assertEqual(self.request("tasks", self.owner)["tasks"][0]["note"], "")
+        self.request(task + "/files/" + staged, self.owner, status=404)
+        self.request(task + "/files/" + staged + "/link", self.owner, status=404)
 
 
 class ZipTest(unittest.TestCase):

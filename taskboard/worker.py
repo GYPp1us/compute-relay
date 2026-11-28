@@ -11,7 +11,6 @@ import tempfile
 import threading
 import zipfile
 from pathlib import Path, PurePosixPath
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
@@ -23,11 +22,8 @@ MAX_INPUT = 128 * 1024 * 1024
 MAX_EXPANDED = 192 * 1024 * 1024
 
 
-def board_request(url, token, path="", data=None, size=None):
-    headers = {"Authorization": f"Bearer {token}"}
-    if size is not None:
-        headers.update({"Content-Length": str(size), "Content-Type": "application/octet-stream"})
-    return urlopen(Request(url + path, data=data, headers=headers), timeout=30)
+def board_request(url, token, path=""):
+    return urlopen(Request(url + path, headers={"Authorization": f"Bearer {token}"}), timeout=30)
 
 
 def expand_zip(archive, target, remaining):
@@ -132,29 +128,6 @@ def container(image, name, work, command, timeout):
     return code
 
 
-def collect(path, url, token):
-    try:
-        directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return
-    try:
-        count = 0
-        for name in sorted(os.listdir(directory)):
-            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode):
-                continue
-            if count >= 12 or info.st_size <= 0:
-                raise ValueError("Results must contain at most 12 nonempty files")
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-            with os.fdopen(fd, "rb") as data, board_request(
-                    url, token, "/files?" + urlencode({"name": name}), data, info.st_size) as result:
-                json.load(result)
-            print(f"Staged result: {name}", flush=True)
-            count += 1
-    finally:
-        os.close(directory)
-
-
 def run_container():
     ident, token = json.loads(sys.stdin.buffer.read(512))
     if not re.fullmatch(r"[a-f0-9]{32}", ident) or not re.fullmatch(r"[a-f0-9]{64}", token):
@@ -171,9 +144,7 @@ def run_container():
                         "tmpfs", str(work)], check=True, timeout=10)
         try:
             stage(work, manifest, url, token)
-            code = container(cfg["image"], name, work, manifest["command"], manifest["timeout"])
-            collect(work / "results", url, token)
-            return code
+            return container(cfg["image"], name, work, manifest["command"], manifest["timeout"])
         finally:
             docker(["rm", "-f", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12)
             subprocess.run(["/usr/bin/umount", str(work)], check=True, timeout=10)

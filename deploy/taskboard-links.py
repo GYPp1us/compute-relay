@@ -13,7 +13,8 @@ def token(role):
 
 
 def link(role):
-    return f"{site}#token={token(role)}"
+    page = "manage" if role == "owner" else "new"
+    return f"{site}{page}#token={token(role)}"
 
 
 print(f"""<!doctype html>
@@ -32,6 +33,7 @@ a {{ color: #1b6754; }}
 <p><a href="{link('owner')}" target="_blank" rel="noreferrer">打开管理任务板</a>，仅你或受信任的 Agent 使用。</p>
 <p><a href="{link('invite')}" target="_blank" rel="noreferrer">打开朋友提交页</a>，复制此链接即可邀请朋友。</p>
 <details><summary>Agent 提交令牌</summary>
+<p><a href="{link('agent')}" target="_blank" rel="noreferrer">打开 Agent 提交页</a>。</p>
 <p>CLI 会读取此文件。另一台机器可把下面的令牌放进环境变量 <code>TASKBOARD_AGENT_TOKEN</code>。</p>
 <code>{token('agent')}</code></details>
 </html>""")
