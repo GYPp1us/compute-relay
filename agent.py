@@ -127,6 +127,8 @@ def detect_caps():
     caps = {"platform": platform.system(), "release": platform.release(),
             "machine": platform.machine(), "python": platform.python_version(),
             "cpu_count": os.cpu_count()}
+    if os.environ.get("RELAY_TASKBOARD_RUNNER") == "1":
+        caps["taskboard_runner"] = 1
     try:
         out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
                              capture_output=True, text=True, encoding="utf-8",
@@ -560,6 +562,9 @@ def main():
     print("=" * 64, flush=True)
 
     threading.Thread(target=oneshot_worker, daemon=True).start()
+    if os.environ.get("TASKBOARD_TELEMETRY_URL") and os.environ.get("TASKBOARD_TELEMETRY_TOKEN"):
+        from taskboard.telemetry import report_forever
+        threading.Thread(target=report_forever, daemon=True).start()
     try:
         while True:
             worker_id = register()

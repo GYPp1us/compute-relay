@@ -1,7 +1,8 @@
 [Unit]
 Description=Dedicated Compute Relay task board worker
-After=compute-relay.service compute-relay-taskboard.service docker.service
-Requires=docker.service compute-relay-taskboard.service
+After=network-online.target compute-relay.service compute-relay-taskboard.service docker.service
+Wants=network-online.target
+Requires=docker.service
 
 [Service]
 User=compute-task-worker

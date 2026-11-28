@@ -1,4 +1,4 @@
-"""Register board tasks from an Agent: python -m taskboard.client register --help."""
+"""Register tasks and update their scheduling from an Agent."""
 import argparse
 import http.client
 import json
@@ -55,27 +55,34 @@ def settings(args):
     return base, token
 
 
-def post(base, token, route, payload, size, mime):
+def request(base, token, route, payload=None, size=0, mime="application/json", expected=200):
     connection_type = http.client.HTTPSConnection if base.scheme == "https" else http.client.HTTPConnection
     connection = connection_type(base.hostname, base.port, timeout=90, blocksize=CHUNK)
     try:
-        connection.request("POST", base.path + "/api/" + route, body=payload, headers={
-            "Authorization": "Bearer " + token,
-            "Content-Length": str(size),
-            "Content-Type": mime,
-        })
+        headers = {"Authorization": "Bearer " + token}
+        if payload is not None:
+            headers.update({"Content-Length": str(size), "Content-Type": mime})
+        connection.request("GET" if payload is None else "POST", base.path + "/api/" + route, body=payload, headers=headers)
         response = connection.getresponse()
         try:
-            result = json.loads(response.read(64 * 1024))
+            result = json.load(response)
         except (ValueError, UnicodeError):
             raise ValueError(f"Board returned HTTP {response.status}") from None
-        if not isinstance(result, dict) or response.status != 201:
+        if not isinstance(result, dict) or response.status != expected:
             error = result.get("error") if isinstance(result, dict) else None
             raise ValueError(error or f"Board returned HTTP {response.status}")
         return result
     finally:
         connection.close()
 
+
+def post(base, token, route, payload, size, mime):
+    return request(base, token, route, payload, size, mime, expected=201)
+
+
+def json_post(base, token, route, data, expected=200):
+    payload = json.dumps(data).encode()
+    return request(base, token, route, payload, len(payload), expected=expected)
 
 def chunks(source, remaining):
     while remaining:
@@ -113,21 +120,59 @@ def register(args):
     return post(base, token, "tasks", payload, len(payload), "application/json")
 
 
+def task_key(value):
+    ident = urlsplit(value).path.rstrip("/").rsplit("/", 1)[-1]
+    if not re.fullmatch(r"[a-f0-9]{32}", ident):
+        raise ValueError("Provide a task ID or its progress URL")
+    return ident
+
+
+def schedule(args):
+    base, token = settings(args)
+    if args.command == "schedule":
+        return request(base, token, "scheduler")
+    if args.command == "heartbeat":
+        return json_post(base, token, "agents/heartbeat", {"agent": args.agent, "active": not args.stop})
+    task = "tasks/" + task_key(args.task)
+    if args.command == "estimate":
+        return json_post(base, token, task + "/estimate", {"estimate": args.percent}, expected=201)
+    machine_id = None
+    if args.command == "bind":
+        machines = request(base, token, "scheduler")["machines"]
+        ids = [m["id"] for m in machines if args.machine in (m["id"], m["worker_name"], m["label"])]
+        if len(ids) != 1:
+            raise ValueError("Provide a unique device name or ID from schedule")
+        machine_id = ids[0]
+    return json_post(base, token, task + "/machine", {"machine_id": machine_id})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url", help="Task board URL (defaults to the access file or TASKBOARD_URL)")
     parser.add_argument("--access-file", type=Path,
                         default=Path(os.environ.get("TASKBOARD_ACCESS_FILE", DEFAULT_ACCESS)))
-    command = parser.add_subparsers(dest="command", required=True).add_parser("register", help="Create a task")
+    sub = parser.add_subparsers(dest="command", required=True)
+    command = sub.add_parser("register", help="Create a task")
     command.add_argument("--title", default="")
     markdown = command.add_mutually_exclusive_group()
     markdown.add_argument("--markdown")
     markdown.add_argument("--markdown-file", help="UTF-8 Markdown file or - for standard input")
     command.add_argument("--github", default="", help="GitHub PR or issue URL")
     command.add_argument("--file", type=Path, action="append", default=[], help="Attachment (repeatable)")
+    sub.add_parser("schedule", help="Read machines, task IDs and assignments")
+    bind = sub.add_parser("bind", help="Bind a machine to a task")
+    bind.add_argument("task")
+    bind.add_argument("machine")
+    sub.add_parser("unbind", help="Clear a task's explicit assignment").add_argument("task")
+    estimate = sub.add_parser("estimate", help="Set the estimated percentage for a task")
+    estimate.add_argument("task")
+    estimate.add_argument("percent", type=int)
+    heartbeat = sub.add_parser("heartbeat", help="Report a working Agent identity")
+    heartbeat.add_argument("agent")
+    heartbeat.add_argument("--stop", action="store_true", help="Stop reporting work for this identity")
     args = parser.parse_args()
     try:
-        print(json.dumps(register(args)))
+        print(json.dumps(register(args) if args.command == "register" else schedule(args)))
     except (ValueError, OSError, http.client.HTTPException) as exc:
         parser.exit(1, f"Task board: {exc}\n")
 

@@ -30,6 +30,8 @@ install -d -m 0700 "$config" "$worker_state" "$worker_state/runs"
 install -d -m 0750 -o compute-taskboard -g compute-taskboard "$state"
 
 python3 - "$config" "$relay_tokens" "$state" "$image" <<'PY'
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -66,6 +68,10 @@ write("board.env", "\n".join([
 write("worker.env", "\n".join([
     "RELAY_SERVER=http://127.0.0.1:8787",
     "RELAY_WORKER_NAME=taskboard-la",
+    "RELAY_TASKBOARD_RUNNER=1",
+    "TASKBOARD_TELEMETRY_URL=http://127.0.0.1:8790/tasks/api/telemetry/taskboard-la",
+    "TASKBOARD_TELEMETRY_TOKEN=" + hmac.new(secret.read_text().strip().encode(), b"telemetry:taskboard-la",
+                                            hashlib.sha256).hexdigest(),
     f"RELAY_WORKER_TOKEN={keys['worker']}",
 ]) + "\n")
 write("worker.json", json.dumps({

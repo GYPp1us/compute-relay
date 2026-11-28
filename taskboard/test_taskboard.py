@@ -125,18 +125,26 @@ class TaskBoardTest(unittest.TestCase):
         self.request(task + "/runs", self.owner, {"command": "echo test"}, status=409)
         upload = self.file(self.owner, "sources.zip", b"repo snapshot")
         self.request(task + "/inputs", self.owner, {"files": [upload]}, status=201)
+        second = self.request("machines", self.owner, {"label": "Build server", "worker_name": "second-node"},
+                              status=201)["id"]
+        agent = self.board.token("agent")
+        self.request(task + "/machine", agent, {"machine_id": second})
 
         def relay(path, data=None):
             if path == "/api/workers":
-                return {"workers": [{"name": "test-node", "online": True, "current_job": None}]}
+                return {"workers": [{"id": "default-id", "name": "test-node", "online": True,
+                                     "caps": {"taskboard_runner": 1}, "current_job": None},
+                                    {"id": "second-id", "name": "second-node", "online": True,
+                                     "caps": {"taskboard_runner": 1}, "current_job": None}]}
             self.assertEqual(path, "/api/jobs")
-            self.assertEqual(data["target"], "test-node")
+            self.assertEqual(data["target"], "second-id")
             self.assertFalse(data["shell"])
             self.worker_token = data["env"]["TASKBOARD_RUN_TOKEN"]
             return {"job_id": "fake-relay"}
 
         with patch.object(self.board, "relay", side_effect=relay):
             run = self.request(task + "/runs", self.owner, {"command": "echo test"}, status=201)
+        self.request(task + "/machine", agent, {"machine_id": None}, status=409)
         run_path = "runs/" + run["id"]
         self.request(run_path, self.owner, status=401)
         manifest = self.request(run_path, self.worker_token)
@@ -155,6 +163,35 @@ class TaskBoardTest(unittest.TestCase):
         self.assertEqual(self.request("tasks", self.owner)["tasks"][0]["note"], "")
         self.request(task + "/files/" + staged, self.owner, status=404)
         self.request(task + "/files/" + staged + "/link", self.owner, status=404)
+
+    def test_public_dashboard_metrics_and_scheduling_permissions(self):
+        agent = self.board.token("agent")
+        source = self.request("tasks", self.invite, {"body": "private task body"}, status=201)["id"]
+        entry = {"label": "Public build node", "worker_name": "private-node-1"}
+        self.request("machines", agent, entry, status=403)
+        machine = self.request("machines", self.owner, entry, status=201)["id"]
+        self.request("scheduler", self.invite, status=403)
+        telemetry = self.request("machines/" + machine + "/telemetry", self.owner)["token"]
+        self.request("machines/" + machine + "/telemetry", agent, status=403)
+        self.request("telemetry/private-node-1", agent, {"cpu": 5}, status=401)
+        self.request("telemetry/private-node-1", telemetry, {"cpu": 12, "memory": 31, "disk": 65})
+        self.request("tasks/" + source + "/machine", agent, {"machine_id": machine})
+        self.request("tasks/" + source + "/estimate", agent, {"estimate": 105}, status=400)
+        self.request("tasks/" + source + "/estimate", agent, {"estimate": 28}, status=201)
+        self.request("agents/heartbeat", agent, {"agent": "session-a"})
+        self.request("agents/heartbeat", agent, {"agent": "session-a"})
+        public = self.request("dashboard")
+        self.assertEqual(public["working_agents"], 1)
+        signals = next(item for item in public["machines"] if item["label"] == entry["label"])
+        self.assertEqual(signals["cpu"], 12)
+        self.assertNotIn("worker_name", signals)
+        task = public["tasks"][0]
+        self.assertEqual(task["estimate"], 28)
+        self.assertEqual(task["title"], "任务进度")
+        self.assertNotIn("machine_id", task)
+        self.assertEqual(self.request("scheduler", agent)["tasks"][0]["machine_id"], machine)
+        self.request("agents/heartbeat", agent, {"agent": "session-a", "active": False})
+        self.assertEqual(self.request("dashboard")["working_agents"], 0)
 
 
 class ZipTest(unittest.TestCase):
