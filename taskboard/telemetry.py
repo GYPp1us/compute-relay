@@ -93,10 +93,10 @@ def report_forever(endpoint=None, token=None, codex_home=None):
     counter = None
     if codex_home:
         if __package__:
-            from .codex_activity import active_subagents
+            from .codex_activity import active_agents
         else:
-            from codex_activity import active_subagents
-        counter = active_subagents
+            from codex_activity import active_agents
+        counter = active_agents
     while True:
         try:
             count = counter(codex_home) if counter else None
@@ -112,10 +112,11 @@ def report_forever(endpoint=None, token=None, codex_home=None):
             previous = ticks
             disk = shutil.disk_usage(disk_path)
             ram, ram_available = memory_stats()
+            main, children = count if count is not None else (None, None)
             report = json.dumps({"cpu": cpu, "memory": round(100 * (1 - ram_available / ram)),
                                  "disk": round(100 * disk.used / disk.total),
                                  "hardware": {**specs, "ram_bytes": ram}, "in_use": recent_input(),
-                                 "codex_active_subagents": count}).encode()
+                                 "codex_active_main": main, "codex_active_subagents": children}).encode()
             with urlopen(Request(endpoint, data=report, headers=headers), timeout=5):
                 pass
             last_report, last_count = now, count

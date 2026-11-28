@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS machines (
     id TEXT PRIMARY KEY, label TEXT NOT NULL, worker_name TEXT NOT NULL UNIQUE,
     cpu INTEGER, memory INTEGER, disk INTEGER, sampled REAL,
     mode TEXT NOT NULL DEFAULT 'relay', hardware TEXT NOT NULL DEFAULT '{}', in_use INTEGER,
-    codex_active_subagents INTEGER
+    codex_active_main INTEGER, codex_active_subagents INTEGER
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, github TEXT NOT NULL,
@@ -182,7 +182,7 @@ class Board:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(machines)")}
             for name, definition in (("mode", "TEXT NOT NULL DEFAULT 'relay'"),
                                      ("hardware", "TEXT NOT NULL DEFAULT '{}'"), ("in_use", "INTEGER"),
-                                     ("codex_active_subagents", "INTEGER")):
+                                     ("codex_active_main", "INTEGER"), ("codex_active_subagents", "INTEGER")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE machines ADD COLUMN {name} {definition}")
             db.execute("INSERT OR IGNORE INTO machines(id,label,worker_name) VALUES (?,?,?)",
@@ -507,6 +507,7 @@ class Board:
                     "hardware": json.loads(row["hardware"]),
                     "relay_online": relay_online, "job_active": relay_busy or row["worker_name"] in busy,
                     "in_use": bool(row["in_use"]) if fresh and row["in_use"] is not None else None,
+                    "codex_active_main": row["codex_active_main"] if fresh else None,
                     "codex_active_subagents": row["codex_active_subagents"] if fresh else None,
                     **{key: row[key] if fresh else None for key in ("cpu", "memory", "disk", "sampled")}}
             if not public:
@@ -541,9 +542,13 @@ class Board:
                 if not public:
                     task["machine_id"] = row["machine_id"]
                 tasks.append(task)
-        counts = [device["codex_active_subagents"] for device in machines if device["codex_active_subagents"] is not None]
+        reports = [(device["codex_active_main"], device["codex_active_subagents"]) for device in machines
+                   if device["codex_active_main"] is not None and device["codex_active_subagents"] is not None]
+        main = sum(total[0] for total in reports) if reports else None
+        children = sum(total[1] for total in reports) if reports else None
         result = {"machines": machines, "tasks": tasks, "working_agents": working_agents,
-                  "codex_active_subagents": sum(counts) if counts else None}
+                  "codex_active_main": main, "codex_active_subagents": children,
+                  "codex_active_agents": main + children if reports else None}
         if owner:
             workers = self.workers or []
             result["candidates"] = sorted({worker["name"] for worker in workers
@@ -573,14 +578,16 @@ class Board:
         in_use = data.get("in_use")
         if in_use is not None and type(in_use) is not bool:
             raise Problem(400, "使用状态必须是布尔值")
-        count = data.get("codex_active_subagents")
-        if count is not None and (type(count) is not int or not 0 <= count <= 2**31 - 1):
-            raise Problem(400, "活跃 Codex 子代理数量必须是非负整数")
+        main, children = [data.get(key) for key in ("codex_active_main", "codex_active_subagents")]
+        if any(count is not None and (type(count) is not int or not 0 <= count <= 2**31 - 1)
+               for count in (main, children)):
+            raise Problem(400, "活跃 Codex 代理数量必须是非负整数")
         hardware = json.dumps(hardware_info(data["hardware"]), ensure_ascii=False) if "hardware" in data else None
         with self.db() as db:
             updated = db.execute("""UPDATE machines SET cpu=?,memory=?,disk=?,sampled=?,in_use=?,
-                                      hardware=COALESCE(?,hardware),codex_active_subagents=? WHERE worker_name=?""",
-                                 (*values, time.time(), in_use, hardware, count, name))
+                                      hardware=COALESCE(?,hardware),codex_active_main=?,codex_active_subagents=?
+                                      WHERE worker_name=?""",
+                                 (*values, time.time(), in_use, hardware, main, children, name))
             if not updated.rowcount:
                 raise Problem(404, "设备未录入")
         return {"ok": True}

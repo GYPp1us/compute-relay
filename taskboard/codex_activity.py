@@ -1,4 +1,4 @@
-"""Count local Codex child turns using read-only Windows runtime metadata."""
+"""Count local Codex turns using read-only Windows runtime metadata."""
 import ctypes
 import os
 import re
@@ -54,8 +54,8 @@ def holds_writer_lock(path):
         api.CloseHandle(handle)
 
 
-def active_subagents(home, lock_probe=holds_writer_lock):
-    """Return an aggregate, or None if the local runtime cannot be observed."""
+def active_agents(home, lock_probe=holds_writer_lock):
+    """Return the main and descendant counts, or None when unavailable."""
     if os.name != "nt" and lock_probe is holds_writer_lock:
         return None
     home = Path(home).resolve()
@@ -65,7 +65,7 @@ def active_subagents(home, lock_probe=holds_writer_lock):
         with closing(sqlite3.connect(history, uri=True, timeout=1)) as db:
             db.execute("PRAGMA query_only=ON")
             db.execute("ATTACH DATABASE ? AS state", (state,))
-            rows = db.execute("""
+            children = db.execute("""
                 SELECT DISTINCT edge.child_thread_id,
                     (SELECT turn.status FROM thread_turns AS turn
                      WHERE turn.thread_id=edge.child_thread_id
@@ -74,8 +74,25 @@ def active_subagents(home, lock_probe=holds_writer_lock):
                 JOIN state.threads AS child ON child.id=edge.child_thread_id
                 WHERE edge.status='open' AND child.archived=0
             """).fetchall()
-        count = 0
-        for ident, status in rows:
+            mains = db.execute("""
+                SELECT DISTINCT turn.thread_id
+                FROM thread_turns AS turn
+                JOIN state.threads AS thread ON thread.id=turn.thread_id
+                WHERE turn.status='inProgress' AND thread.archived=0
+                  AND lower(thread.source) NOT LIKE '%subagent%'
+                  AND NOT EXISTS (SELECT 1 FROM state.thread_spawn_edges AS edge
+                                  WHERE edge.child_thread_id=turn.thread_id)
+                  AND NOT EXISTS (SELECT 1 FROM thread_turns AS later
+                                  WHERE later.thread_id=turn.thread_id
+                                    AND later.rollout_ordinal>turn.rollout_ordinal)
+            """).fetchall()
+        main_count = 0
+        for (ident,) in mains:
+            if not THREAD_ID.fullmatch(ident):
+                return None
+            main_count += lock_probe(home / "thread-writer-locks" / (ident + ".lock"))
+        child_count = 0
+        for ident, status in children:
             if status not in (None, "inProgress"):
                 continue
             if not THREAD_ID.fullmatch(ident):
@@ -83,7 +100,7 @@ def active_subagents(home, lock_probe=holds_writer_lock):
             if lock_probe(home / "thread-writer-locks" / (ident + ".lock")):
                 if status is None:
                     return None
-                count += 1
-        return count
+                child_count += 1
+        return main_count, child_count
     except (sqlite3.Error, OSError):
         return None
