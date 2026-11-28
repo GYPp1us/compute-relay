@@ -228,6 +228,25 @@ class TaskBoardTest(unittest.TestCase):
         self.request("tasks/" + ident + "/machine", self.board.token("agent"), {"machine_id": created["id"]})
         self.request("tasks/" + ident + "/runs", self.owner, {"command": "echo task"}, status=409)
 
+    def test_existing_relay_desktop_keeps_specs_and_reports_job_activity(self):
+        self.request("machines", self.owner, {
+            "label": "Desktop", "worker_name": "registered-desktop",
+            "hardware": {"vcpu": 20, "gpus": [{"name": "Example adapter", "vram_bytes": None}]},
+        }, status=201)
+        workers = [{"id": "record", "name": "registered-desktop", "online": True,
+                    "current_job": "native-job", "caps": {}}]
+        with patch.object(self.board, "relay", return_value={"workers": workers}):
+            self.board.refresh_workers()
+            device = next(node for node in self.request("dashboard")["machines"] if node["label"] == "Desktop")
+            self.assertEqual(device["state"], "relay_busy")
+            self.assertTrue(device["job_active"])
+            self.assertEqual(device["hardware"]["vcpu"], 20)
+            workers[0]["online"] = False
+            device = next(node for node in self.request("dashboard")["machines"] if node["label"] == "Desktop")
+            self.assertFalse(device["relay_online"])
+            self.assertEqual(device["state"], "offline")
+            self.assertEqual(device["hardware"]["gpus"][0]["name"], "Example adapter")
+
 
 class ZipTest(unittest.TestCase):
     def test_zip_cannot_escape_the_workspace(self):

@@ -490,12 +490,20 @@ class Board:
         for row in db.execute("SELECT * FROM machines ORDER BY label, id"):
             fresh = row["sampled"] is not None and time.time() - row["sampled"] <= 45
             state, _ = self.worker_status(workers, row["worker_name"])
+            matching = [worker for worker in workers or [] if worker["name"] == row["worker_name"]]
+            relay_online = any(worker["online"] for worker in matching) if workers is not None else None
+            relay_busy = any(worker["online"] and worker.get("current_job") for worker in matching)
             if row["mode"] == "reporter":
                 state = "reporting" if fresh else "offline"
+            elif state == "setup" and relay_busy:
+                state = "relay_busy"
+            elif state in ("offline", "unavailable") and fresh:
+                state = "reporting"
             if state == "online" and row["worker_name"] in busy:
                 state = "busy"
             info = {"label": row["label"], "state": state,
                     "hardware": json.loads(row["hardware"]),
+                    "relay_online": relay_online, "job_active": relay_busy or row["worker_name"] in busy,
                     "in_use": bool(row["in_use"]) if fresh and row["in_use"] is not None else None,
                     **{key: row[key] if fresh else None for key in ("cpu", "memory", "disk", "sampled")}}
             if not public:
@@ -543,10 +551,12 @@ class Board:
         mode = field(data, "mode", 16) or "relay"
         if not label or not WORKER_NAME.fullmatch(name) or mode not in ("relay", "reporter"):
             raise Problem(400, "请输入显示名称和有效的 Relay 节点名")
+        hardware = json.dumps(hardware_info(data.get("hardware", {})), ensure_ascii=False)
         ident = secrets.token_hex(16)
         with self.db() as db:
             try:
-                db.execute("INSERT INTO machines(id,label,worker_name,mode) VALUES (?,?,?,?)", (ident, label, name, mode))
+                db.execute("INSERT INTO machines(id,label,worker_name,mode,hardware) VALUES (?,?,?,?,?)",
+                           (ident, label, name, mode, hardware))
             except sqlite3.IntegrityError:
                 raise Problem(409, "这个 Relay 节点已录入") from None
         return {"id": ident}

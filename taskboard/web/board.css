@@ -143,8 +143,9 @@ progress::-moz-progress-bar { background: #32846b; }
 .machine-form .fail { grid-column: 1/-1; }
 .badge.online { background: #dff2e6; color: #27593d; }
 .badge.reporting { background: #dff2e6; color: #27593d; }
-.badge.busy { background: #e1f0fb; color: #20526f; }
-.badge.conflict, .badge.setup { background: #fff0d5; color: #704b11; }
+.badge.busy, .badge.relay_busy { background: #e1f0fb; color: #20526f; }
+.badge.setup { background: #dff2e6; color: #27593d; }
+.badge.conflict { background: #fff0d5; color: #704b11; }
 .card-step { display: grid; gap: 3px; padding: 7px 9px; background: #edf5f0; border-radius: 6px; font-size: .87rem; }
 .card-step small, .key-activity { color: #315f50; }
 .step-list { padding-left: 24px; margin: 0; display: grid; gap: 7px; }

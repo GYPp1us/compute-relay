@@ -23,7 +23,8 @@ const states = {
   waiting: ["◷", "等待启动"], working: ["◉", "进行中"], reply: ["◆", "等反馈"], completed: ["✓", "已完成"],
   submitting: ["◷", "正在提交"], pending: ["◷", "等待节点"], running: ["◉", "运行中"],
   online: ["●", "在线"], busy: ["●", "执行中"], offline: ["○", "离线"], reporting: ["●", "状态在线"],
-  setup: ["◷", "待配置"], conflict: ["!", "节点重名"], unavailable: ["?", "调度器暂不可用"],
+  setup: ["●", "Relay 在线"], relay_busy: ["●", "Relay 执行中"],
+  conflict: ["!", "节点重名"], unavailable: ["?", "调度器暂不可用"],
   done: ["✓", "运行结束"], error: ["!", "运行失败"], unknown: ["?", "状态待核对"],
 };
 const clock = new Intl.DateTimeFormat("zh-CN", {
@@ -204,9 +205,10 @@ function hardwareSummary(machine) {
 
 function renderDashboard(data, owner) {
   const byId = new Map(data.machines.map(machine => [machine.id, machine]));
-  const online = data.machines.filter(machine => ["online", "busy", "reporting"].includes(machine.state)).length;
+  const online = data.machines.filter(machine =>
+    ["online", "busy", "reporting", "setup", "relay_busy"].includes(machine.state)).length;
   const working = data.tasks.filter(task => task.state === "working").length;
-  const busy = data.machines.filter(machine => machine.state === "busy").length;
+  const busy = data.machines.filter(machine => machine.job_active).length;
   document.querySelector("#metrics").innerHTML = [
     ["进行中任务", working, "共 " + data.tasks.length + " 项"],
     ["活跃 Agent", data.working_agents, "近两分钟有心跳"],
@@ -238,6 +240,8 @@ function renderDashboard(data, owner) {
       hardwareSummary(machine) +
       (typeof machine.in_use === "boolean" ? '<p class="hint key-activity">' +
         (machine.in_use ? "近 5 分钟有键鼠操作" : "近 5 分钟无键鼠操作") + '</p>' : '') +
+      (machine.state === "reporting" && machine.relay_online === false ? '<p class="hint">Relay 离线</p>' : '') +
+      (owner && ["setup", "relay_busy"].includes(machine.state) ? '<p class="hint">看板隔离执行环境待接入</p>' : '') +
       '<div class="device-load">' + meter("CPU", machine.cpu) + meter("内存", machine.memory) +
       meter("磁盘", machine.disk) + '</div>' +
       '<p class="hint">' + (machine.sampled ? "采样 " + date(machine.sampled) : "等待负载上报") + '</p>' +
