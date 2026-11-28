@@ -52,6 +52,10 @@ p { line-height: 1.65; }
 .buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .card, .task-list { background: var(--card); border: 1px solid var(--line); border-radius: 13px; }
 .card { padding: clamp(18px, 3vw, 27px); }
+.task-edit { margin-bottom: 18px; }
+.task-edit h2, .task-edit p { margin: 0; }
+.task-edit fieldset { display: grid; min-width: 0; padding: 0; border: 0; margin: 0; gap: 14px; }
+.task-edit-names { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
 .stack { display: grid; gap: 18px; }
 .grid { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(250px, 1fr); gap: 21px; align-items: start; }
 .page-label { display: inline-flex; margin-bottom: 15px; font-size: .875rem; font-weight: 650; }
@@ -240,6 +244,7 @@ progress::-moz-progress-bar { background: #32846b; }
   .machine-form { grid-template-columns: minmax(0,1fr); }
 }
 @media (max-width: 480px) {
+  .task-edit-names { grid-template-columns: minmax(0,1fr); }
   .top-inner { display: grid; gap: 7px; padding-block: 9px; }
   .top nav { gap: 6px; }
   .top .button { min-height: 34px; }

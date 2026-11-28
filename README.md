@@ -6,6 +6,8 @@
 
 The board stores tasks in SQLite and submitted files on disk. The public progress page shows the explicit public title, state and progress entries. Submission content, attachments and worker logs are available to the owner in management.
 
+Open a task in management and choose **编辑任务** to change its management name, public name, Markdown description or GitHub PR/Issue link.
+
 The public dashboard also shows estimated task percentages, device utilization and the count of Agents reporting work in the last two minutes. The owner enters device display names and exact Relay node names on the management dashboard. Authorized Agents can bind a recorded machine to a task. An unbound task uses the default LA node. Binding selects the next run's target. It can be changed after an active run finishes.
 
 The public task page shows its ordered steps. The dashboard highlights the first active or pending step and counts completed steps. Owners can edit the public title and steps on the management page. An Agent can read and update steps.
@@ -77,6 +79,7 @@ Use `https://folio-protocol.arcol.site/tasks/api` as the base. Send `Authorizati
 | `POST /tasks/{id}/plan` | Save ordered public steps with `{"revision":1,"steps":[...]}` (owner or Agent). Read the current revision from `GET /progress/{id}`. The owner can also set `public_title`. |
 | `POST /agents/heartbeat` | Report `{"agent":"my-work-session"}` or add `"active":false` to stop (owner or Agent). |
 | `GET /tasks/{id}` | Read the task inputs, progress and runs (owner). Add `?after={version}` to wait up to 20 seconds for a change. |
+| `POST /tasks/{id}/edit` | Save `title`, `public_title`, `body` and `github` (owner). Send the current `content_revision` as `revision`. A concurrent content edit returns HTTP 409. |
 | `POST /uploads?name=package.zip` | Stream a raw file with `Content-Length` (Agent, invite or owner), returning its file ID. Attachments share the board's 1 GiB total storage budget. |
 | `GET /tasks/{id}/files/{file_id}` | Read an input attachment (owner). |
 | `GET /tasks/{id}/files/{file_id}/link` | Get a short-lived URL for an input attachment (owner). |

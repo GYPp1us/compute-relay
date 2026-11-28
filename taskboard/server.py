@@ -25,6 +25,7 @@ WEB = Path(__file__).with_name("web")
 BASE = "/tasks/"
 KEY = re.compile(r"[0-9a-f]{32}")
 GITHUB = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/[0-9]+(?:[?#][^\s]*)?")
+TASK_CONTENT_FIELDS = {"title": 180, "public_title": 180, "body": 100_000, "github": 2048}
 STATES = {"waiting", "working", "reply", "completed"}
 SUBMIT_ROLES = ("owner", "invite", "agent")
 MAX_STORAGE = 1024 * 1024 * 1024
@@ -90,6 +91,18 @@ def field(data, name, limit):
 
 def first_line(text):
     return next((line.strip().lstrip("# ")[:160] for line in text.splitlines() if line.strip()), "")
+
+
+def github_link(data):
+    github = field(data, "github", TASK_CONTENT_FIELDS["github"])
+    if github and not GITHUB.fullmatch(github):
+        raise Problem(400, "请输入 GitHub PR 或 Issue 地址，其他链接可以放在 Markdown 里")
+    return github
+
+
+def content_revision(task):
+    packed = json.dumps([task[name] for name in TASK_CONTENT_FIELDS], ensure_ascii=True)
+    return hashlib.sha256(packed.encode("ascii")).hexdigest()
 
 
 def file_ids(data):
@@ -296,6 +309,7 @@ class Board:
         with self.db() as db:
             db.execute("BEGIN")
             task = dict(self.task(db, task_id))
+            task["content_revision"] = content_revision(task)
             task["state"] = self.progress_state(task["state"])
             task["estimate"] = display_estimate(task["state"], task["estimate"])
             task["steps"] = json.loads(task.pop("public_steps"))
@@ -377,10 +391,8 @@ class Board:
         title = field(data, "title", 180)
         public_title = title
         body = field(data, "body", 100_000)
-        github = field(data, "github", 2048)
+        github = github_link(data)
         ids = file_ids(data)
-        if github and not GITHUB.fullmatch(github):
-            raise Problem(400, "请输入 GitHub PR 或 Issue 地址，其他链接可以放在 Markdown 里")
         if not (body or github or ids):
             raise Problem(400, "写一段说明、贴一个 GitHub 链接或上传一个附件即可")
         ident, now = secrets.token_hex(16), time.time()
@@ -397,6 +409,34 @@ class Board:
             self.attach(db, ids, scope, ident)
         self.notify()
         return {"id": ident, "share_url": self.progress_link(ident)}
+
+    def edit_task(self, task_id, data):
+        revision = data.get("revision")
+        if (set(data) != {*TASK_CONTENT_FIELDS, "revision"} or not isinstance(revision, str)
+                or not re.fullmatch(r"[a-f0-9]{64}", revision)):
+            raise Problem(400, "请提交待编辑字段和当前任务内容版本")
+        title, public_title, body = (field(data, name, TASK_CONTENT_FIELDS[name])
+                                    for name in ("title", "public_title", "body"))
+        github = github_link(data)
+        if not title:
+            raise Problem(400, "请输入管理名称")
+        values = (title, public_title, body, github)
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            task = self.task(db, task_id)
+            if values == tuple(task[name] for name in TASK_CONTENT_FIELDS):
+                return
+            if revision != content_revision(task):
+                raise Problem(409, "任务内容已被修改。请先载入最新内容，再合并你的更改")
+            if not (body or github or self.files_for(db, task_id).fetchone()):
+                raise Problem(400, "请保留说明、GitHub 链接或任务附件中的至少一项")
+            title_changed = public_title != task["public_title"]
+            public_updated = time.time() if title_changed else None
+            db.execute("""UPDATE tasks SET title=?,public_title=?,body=?,github=?,version=version+1,
+                          plan_revision=plan_revision+?,plan_updated=COALESCE(?,plan_updated),
+                          updated=COALESCE(?,updated) WHERE id=?""",
+                       (*values, int(title_changed), public_updated, public_updated, task_id))
+        self.notify()
 
     def update(self, task_id, data):
         kind = field(data, "kind", 20) or "progress"
@@ -925,6 +965,9 @@ class Handler(BaseHTTPRequestHandler):
                 after = qs.get("after", [""])[0]
                 if re.fullmatch(r"[0-9]{1,15}", after) and not board.wait(task_id, int(after)):
                     return self.reply(204)
+                return self.reply(200, board.detail(task_id))
+            if not get and path[3:] == ["edit"]:
+                board.edit_task(task_id, self.data())
                 return self.reply(200, board.detail(task_id))
             if get and len(path) == 5 and path[3] == "files" and KEY.fullmatch(path[4]):
                 return self.download(task_id, path[4])

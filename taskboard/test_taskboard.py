@@ -221,6 +221,53 @@ class TaskBoardTest(unittest.TestCase):
         self.assertEqual(card["step"], steps[1])
         self.assertEqual((card["steps_done"], card["steps_total"]), (1, 2))
 
+    def test_owner_edits_task_content_with_revision_and_preserves_task_links(self):
+        file_id = self.file(self.invite, "input.zip", b"task input")
+        ident = self.request("tasks", self.invite, {"title": "Initial name", "body": "Initial Markdown",
+                                                   "files": [file_id]}, status=201)["id"]
+        task = "tasks/" + ident
+        original = self.request(task, self.owner)
+        agent = self.board.token("agent")
+        steps = [{"label": "Review", "state": "active"}]
+        self.request(task + "/plan", agent, {"revision": 0, "steps": steps})
+        machine = self.request("scheduler", agent)["machines"][0]["id"]
+        self.request(task + "/machine", agent, {"machine_id": machine})
+        self.request(task + "/updates", self.owner,
+                     {"state": "working", "body": "Public status", "estimate": 35}, status=201)
+        before_edit = self.request(task, self.owner)
+        self.assertEqual(before_edit["content_revision"], original["content_revision"])
+        edit = {"revision": original["content_revision"], "title": "Private name", "public_title": "Public name",
+                "body": "# Revised Markdown\n\nPrivate text", "github": "https://github.com/example/demo/issues/7"}
+        self.request(task + "/edit", body=edit, status=401)
+        for role in (agent, self.invite):
+            self.request(task + "/edit", role, edit, status=403)
+        self.request(task + "/edit", self.owner, {**edit, "github": "https://example.com/issue"}, status=400)
+        self.request(task + "/edit", self.owner, {"revision": edit["revision"], "title": "Incomplete"}, status=400)
+        saved = self.request(task + "/edit", self.owner, edit)
+        for name in ("title", "public_title", "body", "github"):
+            self.assertEqual(saved[name], edit[name])
+        for name in ("id", "share_url", "files", "steps", "machine_id", "state", "estimate", "updates"):
+            self.assertEqual(saved[name], before_edit[name])
+        self.assertEqual(saved["version"], before_edit["version"] + 1)
+        self.assertEqual(saved["plan_revision"], before_edit["plan_revision"] + 1)
+        self.assertEqual(self.request(task + "/edit", self.owner, edit)["version"], saved["version"])
+        self.request(task + "/edit", self.owner, {**edit, "body": "Stale draft"}, status=409)
+        self.request(task + "/plan", agent, {"revision": before_edit["plan_revision"], "steps": []}, status=409)
+        published = self.request("progress/" + ident)
+        self.assertEqual(published["title"], "Public name")
+        self.assertEqual(self.request("dashboard")["tasks"][0]["title"], "Public name")
+        for name in ("body", "github", "content_revision", "files"):
+            self.assertNotIn(name, published)
+        attachment_only = self.request(task + "/edit", self.owner, {
+            **edit, "revision": saved["content_revision"], "public_title": "", "body": "", "github": ""})
+        self.assertEqual(attachment_only["files"], saved["files"])
+        self.assertEqual(self.request("progress/" + ident)["title"], "任务进度")
+        bare = self.request("tasks", self.invite, {"body": "Only input"}, status=201)["id"]
+        detail = self.request("tasks/" + bare, self.owner)
+        self.request("tasks/" + bare + "/edit", self.owner, {
+            "revision": detail["content_revision"], "title": "Only title", "public_title": "",
+            "body": "", "github": ""}, status=400)
+
     def test_status_only_device_shows_public_specs_and_cannot_run_jobs(self):
         created = self.request("machines", self.owner, {
             "label": "Main device", "worker_name": "my-desktop", "mode": "reporter",

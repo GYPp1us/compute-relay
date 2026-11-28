@@ -578,7 +578,6 @@ function stepRow(step = {label: "", state: "pending"}) {
 }
 
 function fillPlan(form, task) {
-  form.elements.public_title.value = task.public_title || "";
   form.querySelector("#step-editor").innerHTML = task.steps.map(stepRow).join("");
   form.dataset.revision = String(task.plan_revision);
   form.dataset.dirty = "false";
@@ -586,12 +585,85 @@ function fillPlan(form, task) {
 
 function planForm() {
   return '<section class="card"><h2>公开步骤</h2><div id="steps"></div>' +
-    '<details><summary>编辑公开名称和步骤</summary><form id="plan-form">' +
-    '<label>公开名称<input name="public_title" maxlength="180" placeholder="选填"></label>' +
+    '<details><summary>编辑公开步骤</summary><form id="plan-form">' +
     '<div id="step-editor" class="step-editor"></div><p class="fail" role="alert" hidden></p>' +
     '<div class="buttons"><button type="button" class="button" data-add-step>添加步骤</button>' +
     '<button type="button" class="button" data-reset-plan>读取最新步骤</button>' +
     '<button type="submit" class="button primary">保存公开步骤</button></div></form></details></section>';
+}
+
+function taskEditForm() {
+  return '<form id="task-edit" class="card task-edit" aria-labelledby="task-edit-heading" hidden>' +
+    '<h2 id="task-edit-heading">编辑任务</h2><fieldset><div class="task-edit-names">' +
+    '<label>管理名称<input name="title" maxlength="180" required></label>' +
+    '<label>公开名称<input name="public_title" maxlength="180" placeholder="留空时显示「任务进度」"></label></div>' +
+    '<label>任务说明 <span class="hint">仅管理端可见，支持 Markdown</span>' +
+    '<textarea class="long" name="body" maxlength="100000"></textarea></label>' +
+    '<label>GitHub PR 或 Issue<input name="github" type="url" maxlength="2048" placeholder="https://github.com/…"></label>' +
+    '<p class="hint">请保留说明、链接或已有附件中的至少一项。</p>' +
+    '<div class="buttons"><button type="submit" class="button primary">保存任务</button>' +
+    '<button type="button" class="button" id="cancel-task-edit">取消</button>' +
+    '<button type="button" class="button" id="reload-task-edit" hidden>放弃草稿并载入最新内容</button></div>' +
+    '</fieldset><p class="fail" role="alert" hidden></p></form>';
+}
+
+function setupTaskEditor(prefix) {
+  const form = document.querySelector("#task-edit");
+  const fields = ["title", "public_title", "body", "github"];
+  const trigger = document.querySelector("#edit-task");
+  const reload = form.querySelector("#reload-task-edit");
+  const fieldset = form.querySelector("fieldset");
+  let draftBase;
+  let initialValues;
+  function fill(task) {
+    draftBase = task;
+    for (const name of fields) form.elements[name].value = task[name];
+    initialValues = fields.map(name => form.elements[name].value);
+    form.dataset.revision = task.content_revision;
+    reload.hidden = true;
+    form.querySelector(".fail").hidden = true;
+    form.elements.title.focus();
+  }
+  function close() {
+    form.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    trigger.focus();
+  }
+  trigger.addEventListener("click", () => {
+    if (!form.hidden) return close();
+    form.hidden = false;
+    trigger.setAttribute("aria-expanded", "true");
+    fill(current);
+  });
+  form.querySelector("#cancel-task-edit").addEventListener("click", close);
+  reload.addEventListener("click", async () => {
+    fieldset.disabled = trigger.disabled = true;
+    try {
+      const latest = await json("tasks/" + taskId);
+      if (latest.version >= current.version) drawTask(latest);
+      fieldset.disabled = false;
+      fill(current);
+    } catch (error) { notice(error.message); }
+    finally { fieldset.disabled = trigger.disabled = false; }
+  });
+  action(form, async () => {
+    const values = Object.fromEntries(fields.map((name, index) => {
+      const value = form.elements[name].value;
+      return [name, value === initialValues[index] ? draftBase[name] : value];
+    }));
+    fieldset.disabled = trigger.disabled = true;
+    try {
+      const saved = await json(prefix + "edit", {...values, revision: form.dataset.revision});
+      if (saved.version >= current.version) drawTask(saved);
+    } catch (error) {
+      if (error.status === 409) reload.hidden = false;
+      throw error;
+    } finally {
+      fieldset.disabled = trigger.disabled = false;
+    }
+    close();
+    notice("任务已保存");
+  });
 }
 
 function detailForm() {
@@ -615,10 +687,11 @@ function computeForm() {
 async function showTask(task) {
   main.innerHTML = '<section><div class="heading"><div>' +
     '<h1></h1><div id="task-meta" class="buttons"></div></div>' +
-    '<div class="buttons"><a class="button" href="/tasks/manage">任务列表</a>' +
+    '<div class="buttons"><a class="button" href="/tasks/manage/all">任务列表</a>' +
     '<a class="button" href="/tasks/t/' + taskId + '">查看公开进度</a>' +
-    '<button id="share" class="button" type="button">复制进度链接</button></div></div>' +
-    '<div class="grid"><div class="stack">' +
+    '<button id="share" class="button" type="button">复制进度链接</button>' +
+    '<button id="edit-task" type="button" class="button primary" aria-controls="task-edit" aria-expanded="false">编辑任务</button>' +
+    '</div></div>' + taskEditForm() + '<div class="grid"><div class="stack">' +
     '<section class="card" id="source"></section>' + planForm() +
     '<section class="card"><h2>进度记录</h2><div id="history"></div></section>' +
     '</div><aside class="stack">' + detailForm() +
@@ -631,6 +704,7 @@ async function showTask(task) {
   });
   drawTask(task);
   const prefix = "tasks/" + taskId + "/";
+  setupTaskEditor(prefix);
   const editor = document.querySelector("#plan-form");
   editor.addEventListener("input", () => { editor.dataset.dirty = "true"; });
   editor.addEventListener("click", async event => {
@@ -653,8 +727,7 @@ async function showTask(task) {
     const steps = Array.from(form.querySelectorAll(".step-editor-row"), row => ({
       label: row.querySelector("[data-step-label]").value, state: row.querySelector("[data-step-state]").value
     }));
-    const plan = await json(prefix + "plan", {revision: Number(form.dataset.revision),
-      public_title: form.elements.public_title.value, steps});
+    const plan = await json(prefix + "plan", {revision: Number(form.dataset.revision), steps});
     form.dataset.revision = String(plan.revision);
     form.dataset.dirty = "false";
     notice("公开步骤已更新");
@@ -680,7 +753,10 @@ async function showTask(task) {
   while (true) {
     try {
       const response = await api("tasks/" + taskId + "?after=" + current.version);
-      if (response.status === 200) drawTask(await response.json());
+      if (response.status === 200) {
+        const latest = await response.json();
+        if (latest.version > current.version) drawTask(latest);
+      }
     } catch (error) {
       if (error.status === 401 || error.status === 403) throw error;
       await sleep(2500);
