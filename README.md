@@ -23,6 +23,8 @@ The installer asks for the Relay worker token and the device's telemetry token. 
 
 For a status-only node, select the reporting mode when adding the machine. Run `python -m taskboard.telemetry --config node.json` on the machine with a private JSON config containing `endpoint` set to `https://folio-protocol.arcol.site/tasks/api/telemetry/<node-name>` and `token` set to that device's telemetry token. This reporter runs without Relay credentials. It uploads aggregate load, logical CPU count, RAM, NVIDIA GPU information when available, and on Windows a boolean indicating keyboard or mouse activity in the last five minutes.
 
+To publish the local Windows Codex subagent count, add `codex_home` to the reporter's private JSON configuration and keep `codex_activity.py` beside `telemetry.py`. The reporter reads the local Codex turn and child-relation metadata, checks for a live writer lock, and sends only the aggregate count over HTTPS. It counts spawned descendants at all recorded depths with a live in-progress turn. The dashboard refreshes every 2.5 seconds. If a future Codex version removes the expected local metadata, the board falls back to the Agent heartbeat metric.
+
 ### Run on LA
 
 The installer uses the existing coordinator at `127.0.0.1:8787`, its token file, the existing Nginx site, and a locally available Docker image.

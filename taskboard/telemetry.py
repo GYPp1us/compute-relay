@@ -78,7 +78,7 @@ def gpu_specs():
     return result
 
 
-def report_forever(endpoint=None, token=None):
+def report_forever(endpoint=None, token=None, codex_home=None):
     endpoint = endpoint or os.environ["TASKBOARD_TELEMETRY_URL"]
     token = token or os.environ["TASKBOARD_TELEMETRY_TOKEN"]
     parsed = urlsplit(endpoint)
@@ -88,8 +88,22 @@ def report_forever(endpoint=None, token=None):
     specs = {"vcpu": os.cpu_count(), "gpus": gpu_specs()}
     disk_path = Path(os.environ.get("SystemRoot", "C:/Windows")).anchor if os.name == "nt" else "/"
     previous = None
+    last_report = -float("inf")
+    last_count = None
+    counter = None
+    if codex_home:
+        if __package__:
+            from .codex_activity import active_subagents
+        else:
+            from codex_activity import active_subagents
+        counter = active_subagents
     while True:
         try:
+            count = counter(codex_home) if counter else None
+            now = time.monotonic()
+            if count == last_count and now - last_report < 10:
+                time.sleep(2)
+                continue
             ticks = cpu_ticks()
             cpu = None
             if previous and ticks[0] > previous[0]:
@@ -100,19 +114,21 @@ def report_forever(endpoint=None, token=None):
             ram, ram_available = memory_stats()
             report = json.dumps({"cpu": cpu, "memory": round(100 * (1 - ram_available / ram)),
                                  "disk": round(100 * disk.used / disk.total),
-                                 "hardware": {**specs, "ram_bytes": ram}, "in_use": recent_input()}).encode()
+                                 "hardware": {**specs, "ram_bytes": ram}, "in_use": recent_input(),
+                                 "codex_active_subagents": count}).encode()
             with urlopen(Request(endpoint, data=report, headers=headers), timeout=5):
                 pass
+            last_report, last_count = now, count
         except (OSError, ValueError, KeyError):
             pass
-        time.sleep(10)
+        time.sleep(2 if counter else 10)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
     config = json.loads(parser.parse_args().config.read_text(encoding="utf-8-sig"))
-    report_forever(config["endpoint"], config["token"])
+    report_forever(config["endpoint"], config["token"], config.get("codex_home"))
 
 
 if __name__ == "__main__":

@@ -1,11 +1,13 @@
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -14,6 +16,7 @@ from unittest.mock import patch
 from urllib.parse import urlsplit
 
 from taskboard.client import register
+from taskboard.codex_activity import active_subagents
 from taskboard.server import Board, Handler
 from taskboard.worker import expand_zip
 
@@ -228,6 +231,24 @@ class TaskBoardTest(unittest.TestCase):
         self.request("tasks/" + ident + "/machine", self.board.token("agent"), {"machine_id": created["id"]})
         self.request("tasks/" + ident + "/runs", self.owner, {"command": "echo task"}, status=409)
 
+    def test_codex_aggregate_is_public_and_expires_with_device_sample(self):
+        machine = self.request("machines", self.owner, {
+            "label": "Codex device", "worker_name": "codex-desktop", "mode": "reporter",
+        }, status=201)["id"]
+        token = self.request("machines/" + machine + "/telemetry", self.owner)["token"]
+        self.request("telemetry/codex-desktop", token, {"codex_active_subagents": True}, status=400)
+        self.request("telemetry/codex-desktop", token, {"codex_active_subagents": 0})
+        self.assertEqual(self.request("dashboard")["codex_active_subagents"], 0)
+        self.request("telemetry/codex-desktop", token, {"codex_active_subagents": 3})
+        public = self.request("dashboard")
+        device = next(item for item in public["machines"] if item["label"] == "Codex device")
+        self.assertEqual(public["codex_active_subagents"], 3)
+        self.assertEqual(device["codex_active_subagents"], 3)
+        self.assertNotIn("worker_name", device)
+        with self.board.db() as db:
+            db.execute("UPDATE machines SET sampled=0 WHERE id=?", (machine,))
+        self.assertIsNone(self.request("dashboard")["codex_active_subagents"])
+
     def test_existing_relay_desktop_keeps_specs_and_reports_job_activity(self):
         self.request("machines", self.owner, {
             "label": "Desktop", "worker_name": "registered-desktop",
@@ -246,6 +267,31 @@ class TaskBoardTest(unittest.TestCase):
             self.assertFalse(device["relay_online"])
             self.assertEqual(device["state"], "offline")
             self.assertEqual(device["hardware"]["gpus"][0]["name"], "Example adapter")
+
+
+class CodexActivityTest(unittest.TestCase):
+    def test_nested_children_count_once_and_stale_turns_do_not_count(self):
+        ids = [f"1a2b3c4d-0000-0000-0000-{i:012d}" for i in range(8)]
+        root, child, nested, stale, done, closed, archived, unknown = ids
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            with closing(sqlite3.connect(home / "state_5.sqlite")) as db, db:
+                db.executescript("""CREATE TABLE threads(id TEXT, archived INTEGER);
+                    CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT, status TEXT);""")
+                db.executemany("INSERT INTO threads VALUES (?,?)", [(key, int(key == archived)) for key in ids])
+                db.executemany("INSERT INTO thread_spawn_edges VALUES (?,?,?)", [
+                    (root, child, "open"), (child, nested, "open"), (root, nested, "open"),
+                    *[(root, key, "open") for key in (stale, done, archived, unknown)], (root, closed, "closed"),
+                ])
+            with closing(sqlite3.connect(home / "thread_history_1.sqlite")) as db, db:
+                db.execute("CREATE TABLE thread_turns(thread_id TEXT, rollout_ordinal INTEGER, status TEXT)")
+                db.executemany("INSERT INTO thread_turns VALUES (?,?,?)",
+                               [(key, 1, "inProgress") for key in ids if key != unknown] + [(done, 2, "completed")])
+            live = {root, child, nested, done, closed, archived}
+            self.assertEqual(active_subagents(home, lambda path: path.stem in live), 2)
+            live.add(unknown)
+            self.assertIsNone(active_subagents(home, lambda path: path.stem in live))
+            self.assertIsNone(active_subagents(home / "absent", lambda path: False))
 
 
 class ZipTest(unittest.TestCase):

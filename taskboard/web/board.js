@@ -209,9 +209,11 @@ function renderDashboard(data, owner) {
     ["online", "busy", "reporting", "setup", "relay_busy"].includes(machine.state)).length;
   const working = data.tasks.filter(task => task.state === "working").length;
   const busy = data.machines.filter(machine => machine.job_active).length;
+  const codexCount = data.codex_active_subagents;
   document.querySelector("#metrics").innerHTML = [
     ["进行中任务", working, "共 " + data.tasks.length + " 项"],
-    ["活跃 Agent", data.working_agents, "近两分钟有心跳"],
+    ["活跃 Agent", codexCount ?? data.working_agents,
+      Number.isInteger(codexCount) ? "本机 Codex · 各级子代理" : "近两分钟有心跳"],
     ["设备在线", online + "/" + data.machines.length, busy + " 台正在执行"],
   ].map(([label, count, hint]) => '<article class="metric"><span>' + label + '</span><strong>' +
     count + '</strong><small>' + hint + '</small></article>').join("");
@@ -238,6 +240,8 @@ function renderDashboard(data, owner) {
       badge(machine.state) + '</div>' +
       (owner ? '<p class="hint">' + escapeText(machine.worker_name) + (machine.default ? " · 默认节点" : "") + '</p>' : '') +
       hardwareSummary(machine) +
+      (Number.isInteger(machine.codex_active_subagents) ? '<p class="hint">活跃 Codex 子代理 ' +
+        machine.codex_active_subagents + '</p>' : '') +
       (typeof machine.in_use === "boolean" ? '<p class="hint key-activity">' +
         (machine.in_use ? "近 5 分钟有键鼠操作" : "近 5 分钟无键鼠操作") + '</p>' : '') +
       (machine.state === "reporting" && machine.relay_online === false ? '<p class="hint">Relay 离线</p>' : '') +
@@ -302,7 +306,7 @@ async function showDashboard(owner) {
     });
   }
   await refresh();
-  setInterval(refresh, 5000);
+  setInterval(refresh, 2500);
 }
 
 function files(items) {
