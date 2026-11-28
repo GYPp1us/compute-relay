@@ -170,6 +170,9 @@ class TaskBoardTest(unittest.TestCase):
         self.request(task + "/files/" + staged + "/link", self.owner, status=404)
 
     def test_public_dashboard_metrics_and_scheduling_permissions(self):
+        for route in ("/tasks/all", "/tasks/manage/all"):
+            self.assertIn(b"/tasks/board.js", self.request(route, raw=True))
+        self.request("scheduler", status=401)
         agent = self.board.token("agent")
         source = self.request("tasks", self.invite, {"body": "private task body"}, status=201)["id"]
         entry = {"label": "Public build node", "worker_name": "private-node-1"}

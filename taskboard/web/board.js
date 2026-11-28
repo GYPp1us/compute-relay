@@ -191,6 +191,7 @@ function showNew(owner) {
 }
 
 const taskStates = ["working", "reply", "waiting", "completed"];
+const taskListOrder = ["reply", "waiting", "working", "completed"];
 const onlineStates = new Set(["online", "busy", "reporting", "setup", "relay_busy"]);
 const stepStates = {pending: "待开始", active: "进行中", done: "已完成"};
 const gigabytes = bytes => Number.isFinite(bytes) ? (bytes / 1073741824).toLocaleString("zh-CN", {maximumFractionDigits: 1}) + " GiB" : "—";
@@ -245,43 +246,136 @@ function renderOverview(data) {
     count + '</strong><small>' + hint + '</small></div>').join("");
 }
 
-function renderTaskLanes(tasks, machines, owner) {
-  const byId = new Map(machines.map(machine => [machine.id, machine.label]));
-  const board = document.querySelector("#columns");
-  const archive = board.querySelector("#completed-archive")?.open;
-  const active = board.contains(document.activeElement) ? document.activeElement : null;
-  const taskLink = active?.closest(".work-card")?.getAttribute("href");
-  const archiveFocused = active?.matches("#completed-archive summary");
-  const card = task => {
-    const href = base + (owner ? "manage/" : "t/") + task.id;
-    return '<a class="work-card" href="' + href + '"><h4>' + escapeText(task.title) +
-      '<span aria-hidden="true">›</span></h4>' +
-      (task.step ? '<div class="card-step"><small>' + (task.step.state === "active" ? "当前步骤" : "下一步") +
-        '</small><span>' + escapeText(task.step.label) + '</span></div>' : "") +
-      (task.note ? '<p>' + escapeText(task.note) + '</p>' : "") +
-      (owner ? '<span class="hint">' + escapeText(byId.get(task.machine_id) || "按默认节点调度") + '</span>' : "") +
-      '<div class="card-progress">' + (task.steps_total ?
-        '<small class="hint">已完成 ' + task.steps_done + '/' + task.steps_total + ' 步</small>' : '') +
-      '<div class="meter">' + meter("估算进度", task.estimate) + '</div></div></a>';
-  };
-  board.innerHTML = taskStates.map(state => {
-    const matches = tasks.filter(task => task.state === state);
-    const [first, ...older] = matches;
-    const archived = state === "completed" && older.length > 0;
-    return '<section class="lane ' + state + '" aria-labelledby="lane-' + state + '"><header><h3 id="lane-' + state +
-      '"><span aria-hidden="true">' + states[state][0] + '</span>' + states[state][1] +
-      '</h3><span class="lane-count">' + matches.length + '</span></header><div class="lane-cards">' +
-      (archived ? card(first) + '<details id="completed-archive"' + (archive ? ' open' : '') +
-        '><summary>其余 ' + older.length + ' 项已完成任务</summary><div class="lane-cards">' +
-        older.map(card).join("") + '</div></details>' : matches.map(card).join("") || '<p class="lane-empty">暂无任务</p>') +
-      '</div></section>';
-  }).join("");
-  if (taskLink) {
-    Array.from(board.querySelectorAll(".work-card")).find(link => link.getAttribute("href") === taskLink)
-      ?.focus({preventScroll: true});
-  } else if (archiveFocused) {
-    board.querySelector("#completed-archive summary")?.focus({preventScroll: true});
+function taskHref(task, owner) {
+  return base + (owner ? "manage/" : "t/") + task.id;
+}
+
+function taskStep(task) {
+  if (!task.step) return "";
+  return (task.step.state === "active" ? "当前步骤 · " : "下一步 · ") + task.step.label;
+}
+
+function setupTaskLanes(owner) {
+  const board = document.querySelector("#task-lanes");
+  const toggle = document.querySelector("#lane-motion");
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const canHover = matchMedia("(hover: hover)");
+  let paused = reducedMotion.matches;
+  board.innerHTML = taskStates.map(state => '<section class="lane ' + state + '" aria-labelledby="lane-' + state +
+    '"><header><h3 id="lane-' + state + '"><span aria-hidden="true">' + states[state][0] + '</span>' +
+    states[state][1] + '</h3><span class="lane-count">0</span><div class="lane-controls" hidden>' +
+    '<button type="button" data-direction="-1" aria-label="' + states[state][1] + '向左滚动">‹</button>' +
+    '<button type="button" data-direction="1" aria-label="' + states[state][1] + '向右滚动">›</button></div></header>' +
+    '<div class="lane-track" role="group" aria-labelledby="lane-' + state + '"></div></section>').join("");
+  const view = new IntersectionObserver(entries => {
+    for (const entry of entries) entry.target.dataset.visible = String(entry.isIntersecting);
+  });
+  const lanes = Array.from(board.querySelectorAll(".lane"), (element, index) => {
+    const track = element.querySelector(".lane-track");
+    const controls = element.querySelector(".lane-controls");
+    const buttons = [...controls.querySelectorAll("button")];
+    const lane = {element, track, count:element.querySelector(".lane-count"), state:taskStates[index],
+      markup:"", until:performance.now() + 1600, rollOverAt:0, limit:0, touching:false};
+    function updateControls() {
+      lane.limit = Math.max(0, track.scrollWidth - track.clientWidth);
+      controls.hidden = lane.limit <= 1;
+      track.tabIndex = lane.limit > 1 ? 0 : -1;
+      buttons[0].setAttribute("aria-disabled", String(track.scrollLeft <= 1));
+      buttons[1].setAttribute("aria-disabled", String(track.scrollLeft >= lane.limit - 1));
+    }
+    function manual() {
+      lane.until = performance.now() + 4500;
+      lane.rollOverAt = 0;
+    }
+    function move(direction) {
+      manual();
+      track.scrollBy({left: direction * track.clientWidth * 0.82,
+        behavior: reducedMotion.matches ? "instant" : "smooth"});
+    }
+    controls.addEventListener("click", event => {
+      const button = event.target.closest("button");
+      if (!button || button.getAttribute("aria-disabled") === "true") return;
+      move(Number(button.dataset.direction));
+    });
+    track.addEventListener("scroll", updateControls, {passive:true});
+    track.addEventListener("wheel", manual, {passive:true});
+    track.addEventListener("keydown", event => {
+      if (event.target !== track || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.preventDefault();
+      move(event.key === "ArrowLeft" ? -1 : 1);
+    });
+    track.addEventListener("pointerdown", event => {
+      if (event.pointerType === "touch") lane.touching = true;
+      manual();
+    }, {passive:true});
+    for (const name of ["pointerup", "pointercancel"]) {
+      track.addEventListener(name, () => { lane.touching = false; manual(); }, {passive:true});
+    }
+    view.observe(element);
+    new ResizeObserver(updateControls).observe(track);
+    lane.updateControls = updateControls;
+    return lane;
+  });
+  function updateToggle() {
+    toggle.textContent = paused ? "开启自动滚动" : "暂停自动滚动";
   }
+  toggle.addEventListener("click", () => { paused = !paused; updateToggle(); });
+  reducedMotion.addEventListener("change", event => {
+    if (event.matches) { paused = true; updateToggle(); }
+  });
+  updateToggle();
+  setInterval(() => {
+    if (paused || document.hidden) return;
+    const now = performance.now();
+    for (const lane of lanes) {
+      const {element, track} = lane;
+      if (lane.limit <= 1 || element.dataset.visible !== "true" || lane.touching || now < lane.until ||
+          element.matches(":focus-within") || (canHover.matches && element.matches(":hover"))) continue;
+      if (track.scrollLeft < lane.limit - 1) {
+        track.scrollLeft += 1;
+        lane.rollOverAt = 0;
+      } else if (!lane.rollOverAt) {
+        lane.rollOverAt = now + 1800;
+      } else if (now >= lane.rollOverAt) {
+        track.scrollLeft = 0;
+        lane.until = now + 1200;
+        lane.rollOverAt = 0;
+      }
+    }
+  }, 50);
+
+  return (tasks, machines) => {
+    const byId = new Map(machines.map(machine => [machine.id, machine.label]));
+    const active = board.contains(document.activeElement) ? document.activeElement : null;
+    const taskLink = active?.closest(".work-card")?.getAttribute("href");
+    for (const lane of lanes) {
+      const {state, track, count, updateControls, element} = lane;
+      const matches = tasks.filter(task => task.state === state);
+      const markup = matches.map(task => {
+        const detail = taskStep(task);
+        const machine = owner ? byId.get(task.machine_id) || "按默认节点调度" : "";
+        const title = escapeText(task.title);
+        return '<a class="work-card" href="' + taskHref(task, owner) + '"><h4 title="' + title + '">' + title +
+          '</h4>' + (detail ? '<span class="rail-detail" title="' + escapeText(detail) + '">' +
+          escapeText(detail) + '</span>' : "") +
+          (machine ? '<span class="rail-detail" title="' + escapeText(machine) + '">' + escapeText(machine) + '</span>' : "") +
+          '<div class="rail-progress">' + (task.steps_total ?
+            '<small>' + task.steps_done + '/' + task.steps_total + ' 步</small>' : "") +
+          '<div class="meter">' + meter("估算进度", task.estimate) + '</div></div></a>';
+      }).join("") || '<p class="lane-empty">暂无任务</p>';
+      if (lane.markup === markup) continue;
+      const offset = track.scrollLeft;
+      track.innerHTML = markup;
+      track.scrollLeft = offset;
+      element.classList.toggle("lane-empty-state", !matches.length);
+      count.textContent = matches.length;
+      lane.markup = markup;
+      updateControls();
+    }
+    if (taskLink && !active.isConnected) {
+      [...board.querySelectorAll(".work-card")].find(link => link.getAttribute("href") === taskLink)?.focus({preventScroll:true});
+    }
+  };
 }
 
 function renderMachineCards(machines, tasks, owner) {
@@ -331,7 +425,10 @@ async function showDashboard(owner) {
     '<nav class="dash-links" aria-label="看板区块"><a href="#task-board">任务进度</a><a href="#usage">Codex 用量</a>' +
     '<a href="#devices">算力设备</a>' + (owner ? '<a href="#machine-entry">录入设备</a>' : '') + '</nav>' +
     '<div class="dash-layout"><section class="dash-section" id="task-board" aria-labelledby="tasks-heading">' +
-    '<div class="section-title"><h2 id="tasks-heading">任务进度</h2></div><div id="columns" class="columns"></div></section>' +
+    '<div class="section-title"><h2 id="tasks-heading">任务进度</h2><div class="buttons task-board-actions">' +
+    '<button class="button" id="lane-motion" type="button" aria-controls="task-lanes">暂停自动滚动</button>' +
+    '<a class="button primary" href="' + base + (owner ? "manage/all" : "all") + '">全部任务</a></div></div>' +
+    '<div id="task-lanes" class="task-lanes"></div></section>' +
     '<section class="dash-section usage-panel" id="usage" aria-labelledby="usage-heading">' +
     '<div class="section-title"><h2 id="usage-heading">Codex 用量</h2><span id="usage-status" class="sync-status">等待上报</span></div>' +
     '<div id="usage-values" class="usage-metrics"></div><p id="usage-context" class="hint"></p></section>' +
@@ -345,6 +442,7 @@ async function showDashboard(owner) {
       '<option value="relay">执行作业</option><option value="reporter">上报状态</option></select></label>' +
       '<div><button type="submit" class="button primary">录入设备</button></div>' +
       '<p class="fail" role="alert" hidden></p></form></section>' : '') + '</div>';
+  const renderTaskLanes = setupTaskLanes(owner);
   const signatures = new Map();
   function changed(key, value) {
     const next = JSON.stringify(value);
@@ -374,7 +472,7 @@ async function showDashboard(owner) {
         data.codex_active_agents, data.codex_active_main, data.codex_active_subagents])) renderOverview(data);
       if (changed("usage", data.codex_usage ?? null)) renderUsage(data.codex_usage);
       const labels = owner ? data.machines.map(machine => [machine.id, machine.label]) : [];
-      if (changed("tasks", [data.tasks, labels])) renderTaskLanes(data.tasks, data.machines, owner);
+      if (changed("tasks", [data.tasks, labels])) renderTaskLanes(data.tasks, data.machines);
       const assigned = owner ? data.tasks.map(task => [task.id, task.machine_id, task.title]) : [];
       if (changed("machines", [data.machines, assigned])) renderMachineCards(data.machines, data.tasks, owner);
       if (owner && changed("candidates", data.candidates)) {
@@ -599,6 +697,74 @@ function navigation(session) {
   document.querySelector("#invite")?.addEventListener("click", () => copy(session.invite_url));
 }
 
+async function showAllTasks(owner) {
+  document.title = "全部任务 · " + siteTitle;
+  const boardHref = base + (owner ? "manage" : "");
+  main.innerHTML = '<section class="all-tasks"><div class="heading"><h1>全部任务</h1>' +
+    '<a class="button" href="' + boardHref + '">返回看板</a></div>' +
+    '<div class="task-filters card"><label>搜索任务<input id="task-search" type="search" maxlength="120" ' +
+    'placeholder="名称、步骤或进度说明"></label><label>任务状态<select id="task-status"><option value="">全部状态</option>' +
+    taskListOrder.map(state => '<option value="' + state + '">' + states[state][1] + '</option>').join("") +
+    '</select></label><button class="button" id="clear-task-filters" type="button" disabled>清除筛选</button></div>' +
+    '<p class="hint" id="task-list-status" role="status">正在加载任务…</p><div id="all-task-results" class="task-results"></div></section>';
+  const search = document.querySelector("#task-search");
+  const status = document.querySelector("#task-status");
+  const reset = document.querySelector("#clear-task-filters");
+  const result = document.querySelector("#all-task-results");
+  const message = document.querySelector("#task-list-status");
+  let tasks;
+  let loadError = false;
+  const normal = text => text.normalize("NFKC").toLowerCase();
+  function render() {
+    const query = normal(search.value.trim());
+    reset.disabled = !search.value && !status.value;
+    if (!tasks) return;
+    const matches = tasks.filter(task => (!status.value || task.state === status.value) &&
+      (!query || [task.title, task.step?.label, task.note].some(value => value && normal(value).includes(query))));
+    message.textContent = (matches.length === tasks.length ? "共 " + tasks.length + " 项任务" :
+      "显示 " + matches.length + " / " + tasks.length + " 项任务") + (loadError ? " · 更新暂缓" : "");
+    const active = result.contains(document.activeElement) ? document.activeElement : null;
+    result.innerHTML = taskListOrder.map(state => {
+      const group = matches.filter(task => task.state === state);
+      if (!group.length) return "";
+      return '<section class="task-list" aria-labelledby="list-' + state + '"><div class="list-head"><h2 id="list-' +
+        state + '">' + badge(state) + '</h2><span>' + group.length + ' 项</span></div>' +
+        group.map(task => '<a class="task-row all-task-row" href="' + taskHref(task, owner) + '">' +
+          '<div><strong class="task-title">' + escapeText(task.title) + '</strong>' +
+          (task.step ? '<span class="task-row-step">' + escapeText(taskStep(task)) + '</span>' : "") +
+          (task.note ? '<span class="task-note">' + escapeText(task.note) + '</span>' : "") + '</div>' +
+          '<div class="task-row-progress"><div class="meter">' + meter("估算进度", task.estimate) + '</div>' +
+          (task.steps_total ? '<small class="hint">已完成 ' + task.steps_done + '/' + task.steps_total + ' 步</small>' : "") +
+          '</div></a>').join("") + '</section>';
+    }).join("") || '<p class="empty card">' + (tasks.length ? "没有符合条件的任务" : "暂无任务") + '</p>';
+    if (active) [...result.querySelectorAll("a")].find(link => link.href === active.href)?.focus({preventScroll:true});
+  }
+  search.addEventListener("input", event => { if (!event.isComposing) render(); });
+  search.addEventListener("compositionend", render);
+  status.addEventListener("change", render);
+  reset.addEventListener("click", () => { search.value = ""; status.value = ""; render(); search.focus(); });
+  let last = "";
+  async function refresh() {
+    try {
+      const data = await json(owner ? "scheduler" : "dashboard");
+      const signature = JSON.stringify(data.tasks);
+      if (signature !== last || loadError) {
+        tasks = data.tasks;
+        loadError = false;
+        last = signature;
+        render();
+      }
+    } catch {
+      if (tasks && !loadError) message.textContent += " · 更新暂缓";
+      if (!tasks) message.textContent = "任务暂未加载，20 秒后重试。";
+      loadError = true;
+    } finally {
+      setTimeout(refresh, refreshInterval);
+    }
+  }
+  await refresh();
+}
+
 async function showPublic(task) {
   main.innerHTML = '<section class="narrow"><div class="heading"><div><h1></h1><div id="task-meta" class="buttons"></div></div>' +
     '<div class="buttons"><button id="share" class="button" type="button">复制进度链接</button>' +
@@ -621,6 +787,10 @@ async function showPublic(task) {
 async function begin() {
   navigation();
   if (publicTask) return showPublic(await json("progress/" + taskId));
+  if (page === "all") {
+    token = "";
+    return showAllTasks(false);
+  }
   if (!page && !incoming) {
     token = "";
     return showDashboard(false);
@@ -633,6 +803,7 @@ async function begin() {
   } else if (manage) {
     if (!owner) throw new Error("请输入管理令牌");
     navigation(session);
+    if (page === "manage/all") return showAllTasks(true);
     if (taskId) return showTask(await json("tasks/" + taskId));
     return showDashboard(true);
   } else {

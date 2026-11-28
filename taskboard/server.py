@@ -847,7 +847,7 @@ class Handler(BaseHTTPRequestHandler):
         if get and path == ["healthz"]:
             self.reply(200, {"ok": True})
             return
-        if get and (path in ([""], ["new"], ["manage"]) or
+        if get and (path in ([""], ["new"], ["all"], ["manage"], ["manage", "all"]) or
                     (len(path) == 2 and path[0] in ("t", "manage") and KEY.fullmatch(path[1]))):
             return self.asset("index.html", "text/html; charset=utf-8")
         if get and path in (["board.css"], ["board.js"]):
