@@ -117,6 +117,17 @@ details form { margin-top: 13px; }
 #dashboard-status:empty { display: none; }
 .dash-section { display: grid; gap: 12px; scroll-margin-block-start: 22px; }
 .section-title h2 { margin: 0; font-size: 1.38rem; }
+.usage-panel { padding: clamp(14px, 2.6vw, 24px); border: 1px solid #ccded5; border-radius: 16px; background: #edf4ef; }
+.usage-title { display: flex; flex-wrap: wrap; align-items: center; gap: 9px 13px; }
+.usage-status { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 3px 9px; background: #e3eae5; color: #40584c; font-size: .79rem; }
+.usage-status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.usage-status.live { background: #d8ede1; color: #266349; }
+#usage-context { margin: 0; }
+#usage-context:empty { display: none; }
+.usage-metrics { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.usage-metrics .metric { min-width: 0; grid-template-rows: auto 1fr auto; }
+.usage-metrics .metric strong { align-self: center; color: #204e42; }
+.usage-metrics .usage-model strong { max-width: 100%; font-size: clamp(1rem,2.5vw,1.6rem); overflow-wrap: anywhere; }
 .columns { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 12px; }
 .lane { min-width: 0; border: 1px solid var(--line); border-radius: 13px; padding: 10px; background: #edf2ef; }
 .lane header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; padding-inline: 1px; color: #485f56; }
@@ -174,6 +185,7 @@ progress::-moz-progress-bar { background: #32846b; }
   .task-row { padding-inline: 13px; gap: 9px; }
   .list-head { padding-inline: 13px; }
   .dash-hero { align-items: flex-start; flex-direction: column; }
+  .usage-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .machine-form { grid-template-columns: minmax(0,1fr); }
 }
 @media (max-width: 480px) {

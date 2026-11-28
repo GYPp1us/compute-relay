@@ -8,6 +8,7 @@ import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timezone
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -17,6 +18,7 @@ from urllib.parse import urlsplit
 
 from taskboard.client import register
 from taskboard.codex_activity import active_agents
+from taskboard.codex_usage import UsageMeter
 from taskboard.server import Board, Handler
 from taskboard.worker import expand_zip
 
@@ -270,6 +272,31 @@ class TaskBoardTest(unittest.TestCase):
             self.assertEqual(device["state"], "offline")
             self.assertEqual(device["hardware"]["gpus"][0]["name"], "Example adapter")
 
+    def test_codex_usage_keeps_last_good_public_sample(self):
+        machine = self.request("machines", self.owner, {
+            "label": "Usage device", "worker_name": "usage-desktop", "mode": "reporter",
+        }, status=201)["id"]
+        token = self.request("machines/" + machine + "/telemetry", self.owner)["token"]
+        route = "telemetry/usage-desktop"
+        usage = {"since": 1700000000, "tokens": 2_345_678_901, "calls": 35, "top_model": "gpt-example", "tps": 4.75}
+        self.assertIsNone(self.request("dashboard")["codex_usage"])
+        self.request(route, token, {"codex_usage": {**usage, "tps": float("inf")}}, status=400)
+        self.request(route, token, {"codex_usage": {**usage, "calls": True}}, status=400)
+        self.request(route, token, {"codex_usage": {**usage, "top_model": "<script>"}}, status=400)
+        self.request(route, token, {"codex_usage": {**usage, "private": "discard"}})
+        public = self.request("dashboard")["codex_usage"]
+        self.assertTrue(public["live"])
+        self.assertEqual(public["label"], "Usage device")
+        self.assertEqual({key: public[key] for key in usage}, usage)
+        self.assertNotIn("private", public)
+        with self.board.db() as db:
+            db.execute("UPDATE machines SET codex_usage_sampled=1 WHERE id=?", (machine,))
+        self.request(route, token, {"codex_usage": None})
+        stale = self.request("dashboard")["codex_usage"]
+        self.assertFalse(stale["live"])
+        self.assertEqual(stale["sampled"], 1)
+        self.assertEqual(stale["tps"], 4.75)
+
 
 class CodexActivityTest(unittest.TestCase):
     def test_main_and_nested_children_count_once_and_stale_turns_do_not_count(self):
@@ -295,6 +322,78 @@ class CodexActivityTest(unittest.TestCase):
             live.add(unknown)
             self.assertIsNone(active_agents(home, lambda path: path.stem in live))
             self.assertIsNone(active_agents(home / "absent", lambda path: False))
+
+
+class CodexUsageTest(unittest.TestCase):
+    since = 1700000000
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name)
+        self.sessions = self.home / "sessions"
+        self.sessions.mkdir()
+        self.state = self.home / "state_5.sqlite"
+        self.ledger = self.home / "usage.sqlite"
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("CREATE TABLE threads(id TEXT, rollout_path TEXT, model TEXT, updated_at INTEGER)")
+
+    def rollout(self, name, lines):
+        path = self.sessions / (name + ".jsonl")
+        path.write_text("".join(lines), encoding="utf-8")
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("INSERT INTO threads VALUES (?,?,?,?)", (name, str(path), "fallback", self.since + 100))
+        return path
+
+    def record(self, elapsed, kind, **payload):
+        stamp = datetime.fromtimestamp(self.since + elapsed, timezone.utc).isoformat()
+        return json.dumps({"timestamp": stamp, "type": kind, "payload": payload}) + "\n"
+
+    def receipt(self, elapsed, response, tokens, output, total, turn="t1", thread="main"):
+        return self.record(elapsed, "token_usage_record", response_id=response, turn_id=turn, thread_id=thread,
+                           usage={"total_tokens": tokens, "output_tokens": output},
+                           turn_token_usage={"total_tokens": total})
+
+    def test_weighted_tps_excludes_tool_wait_cutoff_settings_changes_and_missing_receipts(self):
+        self.rollout("main", [
+            self.record(-10, "turn_context", turn_id="t1", model="gpt-example"),
+            self.receipt(-5, "pre", 50, 10, 50),
+            self.receipt(1, "a", 100, 50, 150),
+            self.record(10, "response_item", type="function_call", call_id="tool"),
+            self.receipt(11, "b", 200, 100, 350),
+            self.record(31, "response_item", type="function_call_output", call_id="tool"),
+            self.receipt(61, "c", 180, 90, 530),
+            self.record(62, "event_msg", type="stream_error"),
+            self.receipt(102, "d", 100, 90, 630),
+            self.receipt(112, "e", 100, 90, 780),
+            self.record(113, "turn_context", turn_id="t1", model="other-model"),
+            self.receipt(115, "f", 150, 100, 930),
+        ])
+        meter = UsageMeter(self.home, self.ledger, self.since)
+        self.assertEqual(meter.refresh(now=self.since + 115), {
+            "since": self.since, "tokens": 830, "calls": 6, "top_model": "gpt-example", "tps": 4.75,
+        })
+
+    def test_checkpoint_duplicate_receipts_and_missing_tool_output(self):
+        context = self.record(0, "turn_context", turn_id="t1", model="gpt-example")
+        first = self.receipt(2, "a", 20, 10, 20)
+        second = self.receipt(12, "b", 30, 20, 50)
+        main = self.rollout("main", [context, self.record(1, "response_item", type="custom_tool_call", call_id="lost"),
+                                     first, second[:-5]])
+        self.rollout("fork", [context, first])
+        meter = UsageMeter(self.home, self.ledger, self.since)
+        self.assertEqual(meter.refresh(now=self.since + 12)["calls"], 1)
+        with main.open("a", encoding="utf-8") as stream:
+            stream.write(second[-5:])
+        second_sample = meter.refresh(now=self.since + 12)
+        self.assertEqual(second_sample["calls"], 2)
+        self.assertIsNone(second_sample["tps"])
+        with main.open("a", encoding="utf-8") as stream:
+            stream.write(self.receipt(22, "c", 40, 30, 90))
+        restarted = UsageMeter(self.home, self.ledger, self.since)
+        self.assertEqual(restarted.refresh(now=self.since + 22), {
+            "since": self.since, "tokens": 90, "calls": 3, "top_model": "gpt-example", "tps": 3.0,
+        })
 
 
 class ZipTest(unittest.TestCase):

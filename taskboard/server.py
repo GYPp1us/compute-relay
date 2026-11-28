@@ -18,6 +18,8 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
+from .codex_usage import MODEL
+
 
 WEB = Path(__file__).with_name("web")
 BASE = "/tasks/"
@@ -31,13 +33,14 @@ MAX_BODY = 256 * 1024
 ACTIVE_RUNS = ("submitting", "pending", "running")
 WORKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 AGENT_WINDOW = 120
+CODEX_REPORT_WINDOW = 45
 STEP_STATES = {"pending", "active", "done"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machines (
     id TEXT PRIMARY KEY, label TEXT NOT NULL, worker_name TEXT NOT NULL UNIQUE,
     cpu INTEGER, memory INTEGER, disk INTEGER, sampled REAL,
     mode TEXT NOT NULL DEFAULT 'relay', hardware TEXT NOT NULL DEFAULT '{}', in_use INTEGER,
-    codex_active_main INTEGER, codex_active_subagents INTEGER
+    codex_active_main INTEGER, codex_active_subagents INTEGER, codex_usage TEXT, codex_usage_sampled REAL
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, github TEXT NOT NULL,
@@ -150,6 +153,18 @@ def hardware_info(value):
     return result
 
 
+def codex_usage_info(value):
+    if not isinstance(value, dict):
+        raise Problem(400, "无效的 Codex 用量统计")
+    since, tokens, calls, model, tps = (value.get(key) for key in ("since", "tokens", "calls", "top_model", "tps"))
+    if (type(since) is not int or not 0 < since <= 253402300799
+            or any(type(count) is not int or not 0 <= count <= 2**53 - 1 for count in (tokens, calls))
+            or (model is not None and (not isinstance(model, str) or not MODEL.fullmatch(model)))
+            or (tps is not None and (type(tps) not in (int, float) or not 0 <= tps <= 2**53 - 1))):
+        raise Problem(400, "无效的 Codex 用量统计")
+    return {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps}
+
+
 class Board:
     def __init__(self):
         self.root = Path(os.environ.get("TASKBOARD_DATA", "taskboard-data")).resolve()
@@ -182,7 +197,8 @@ class Board:
             columns = {column["name"] for column in db.execute("PRAGMA table_info(machines)")}
             for name, definition in (("mode", "TEXT NOT NULL DEFAULT 'relay'"),
                                      ("hardware", "TEXT NOT NULL DEFAULT '{}'"), ("in_use", "INTEGER"),
-                                     ("codex_active_main", "INTEGER"), ("codex_active_subagents", "INTEGER")):
+                                     ("codex_active_main", "INTEGER"), ("codex_active_subagents", "INTEGER"),
+                                     ("codex_usage", "TEXT"), ("codex_usage_sampled", "REAL")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE machines ADD COLUMN {name} {definition}")
             db.execute("INSERT OR IGNORE INTO machines(id,label,worker_name) VALUES (?,?,?)",
@@ -517,11 +533,15 @@ class Board:
         return result
 
     def dashboard(self, public=False, owner=False):
+        now = time.time()
         with self.db() as db:
             db.execute("BEGIN")
             machines = self.machine_views(db, public)
             working_agents = db.execute("SELECT COUNT(*) FROM agent_activity WHERE seen>?",
-                                        (time.time() - AGENT_WINDOW,)).fetchone()[0]
+                                        (now - AGENT_WINDOW,)).fetchone()[0]
+            usage_row = db.execute("""SELECT label,codex_usage,codex_usage_sampled FROM machines
+                                      WHERE codex_usage IS NOT NULL
+                                      ORDER BY codex_usage_sampled DESC,id LIMIT 1""").fetchone()
             tasks = []
             for row in db.execute("""SELECT id,title,public_title,public_steps,state,machine_id,estimate,created,updated,
                 (SELECT body FROM updates WHERE task_id=tasks.id AND kind='progress' AND trim(body)<>''
@@ -548,7 +568,11 @@ class Board:
         children = sum(total[1] for total in reports) if reports else None
         result = {"machines": machines, "tasks": tasks, "working_agents": working_agents,
                   "codex_active_main": main, "codex_active_subagents": children,
-                  "codex_active_agents": main + children if reports else None}
+                  "codex_active_agents": main + children if reports else None, "codex_usage": None}
+        if usage_row:
+            sampled = usage_row["codex_usage_sampled"]
+            result["codex_usage"] = {**json.loads(usage_row["codex_usage"]), "label": usage_row["label"],
+                                     "sampled": sampled, "live": now - sampled < CODEX_REPORT_WINDOW}
         if owner:
             workers = self.workers or []
             result["candidates"] = sorted({worker["name"] for worker in workers
@@ -583,11 +607,15 @@ class Board:
                for count in (main, children)):
             raise Problem(400, "活跃 Codex 代理数量必须是非负整数")
         hardware = json.dumps(hardware_info(data["hardware"]), ensure_ascii=False) if "hardware" in data else None
+        usage = data.get("codex_usage")
+        usage = json.dumps(codex_usage_info(usage)) if usage is not None else None
+        now = time.time()
         with self.db() as db:
             updated = db.execute("""UPDATE machines SET cpu=?,memory=?,disk=?,sampled=?,in_use=?,
-                                      hardware=COALESCE(?,hardware),codex_active_main=?,codex_active_subagents=?
+                                      hardware=COALESCE(?,hardware),codex_active_main=?,codex_active_subagents=?,
+                                      codex_usage=COALESCE(?,codex_usage),codex_usage_sampled=COALESCE(?,codex_usage_sampled)
                                       WHERE worker_name=?""",
-                                 (*values, time.time(), in_use, hardware, main, children, name))
+                                 (*values, now, in_use, hardware, main, children, usage, now if usage else None, name))
             if not updated.rowcount:
                 raise Problem(404, "设备未录入")
         return {"ok": True}

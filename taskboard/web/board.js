@@ -30,6 +30,11 @@ const states = {
 const clock = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
 });
+const usageClock = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
+  second: "2-digit", hour12: false,
+});
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 2 });
 const escapeText = (value = "") => String(value).replace(/[&<>"']/g, char =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const date = (seconds) => clock.format(new Date(seconds * 1000));
@@ -203,6 +208,23 @@ function hardwareSummary(machine) {
       '</dd></div>').join("") + '</dl>';
 }
 
+function renderUsage(usage) {
+  const number = value => Number.isFinite(value) ? compact.format(value) : "—";
+  const time = value => usageClock.format(new Date(value * 1000));
+  const status = document.querySelector("#usage-status");
+  status.textContent = usage ? (usage.live ? "实时同步" : "同步暂缓") : "等待上报";
+  status.classList.toggle("live", Boolean(usage?.live));
+  document.querySelector("#usage-context").textContent = usage ?
+    usage.label + " · 自 " + time(usage.since) + " 累计 · 更新于 " + time(usage.sampled) + "（北京时间）" : "";
+  document.querySelector("#usage-values").innerHTML = [
+    ["总 Token", number(usage?.tokens), "累计输入与输出"],
+    ["模型调用", number(usage?.calls), "有用量回执的响应"],
+    ["最多使用的模型", usage?.top_model || "—", "按调用次数", " usage-model"],
+    ["累计平均 TPS", number(usage?.tps), "可信区间输出 Token / 秒"],
+  ].map(([label, value, hint, style = ""]) => '<article class="metric' + style + '"><span>' + label +
+    '</span><strong>' + escapeText(value) + '</strong><small>' + hint + '</small></article>').join("");
+}
+
 function renderDashboard(data, owner) {
   const byId = new Map(data.machines.map(machine => [machine.id, machine]));
   const online = data.machines.filter(machine =>
@@ -218,6 +240,7 @@ function renderDashboard(data, owner) {
     ["设备在线", online + "/" + data.machines.length, busy + " 台正在执行"],
   ].map(([label, count, hint]) => '<article class="metric"><span>' + label + '</span><strong>' +
     count + '</strong><small>' + hint + '</small></article>').join("");
+  renderUsage(data.codex_usage);
 
   document.querySelector("#columns").innerHTML = taskStates.map(state => {
     const cards = data.tasks.filter(task => task.state === state);
@@ -265,9 +288,13 @@ async function showDashboard(owner) {
   main.innerHTML = '<section class="dashboard"><div class="dash-hero"><div><h1>' +
     (owner ? "调度看板" : "任务看板") + '</h1><p>' + (owner ? "录入设备、查看任务绑定和运行状态。" :
     "查看任务进展、活跃 Agent 和当前设备负载。") + '</p></div><div class="buttons">' +
-    '<a class="button" href="#devices">设备负载</a>' + (owner ?
+    '<a class="button" href="#usage">Codex 用量</a><a class="button" href="#devices">设备负载</a>' + (owner ?
     '<a class="button primary" href="#machine-entry">录入设备</a>' : '') + '</div></div>' +
     '<div id="metrics" class="metrics"></div><p id="dashboard-status" class="hint" role="status">正在同步看板…</p>' +
+    '<section class="dash-section usage-panel" id="usage" aria-labelledby="usage-heading">' +
+    '<div class="section-title usage-title"><h2 id="usage-heading">Codex 实时用量</h2>' +
+    '<span id="usage-status" class="usage-status">等待上报</span></div><p id="usage-context" class="hint"></p>' +
+    '<div id="usage-values" class="metrics usage-metrics"></div></section>' +
     '<section class="dash-section"><div class="section-title"><h2>任务进度</h2></div><div id="columns" class="columns"></div></section>' +
     '<section class="dash-section" id="devices"><div class="section-title"><h2>算力设备</h2></div>' +
     '<div id="machines" class="devices"></div></section>' + (owner ?

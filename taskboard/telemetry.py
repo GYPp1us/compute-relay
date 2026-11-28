@@ -5,6 +5,7 @@ import ctypes
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import time
 from pathlib import Path
@@ -78,7 +79,7 @@ def gpu_specs():
     return result
 
 
-def report_forever(endpoint=None, token=None, codex_home=None):
+def report_forever(endpoint=None, token=None, codex_home=None, usage_meter=None):
     endpoint = endpoint or os.environ["TASKBOARD_TELEMETRY_URL"]
     token = token or os.environ["TASKBOARD_TELEMETRY_TOKEN"]
     parsed = urlsplit(endpoint)
@@ -90,6 +91,7 @@ def report_forever(endpoint=None, token=None, codex_home=None):
     previous = None
     last_report = -float("inf")
     last_count = None
+    last_usage = None
     counter = None
     if codex_home:
         if __package__:
@@ -100,8 +102,12 @@ def report_forever(endpoint=None, token=None, codex_home=None):
     while True:
         try:
             count = counter(codex_home) if counter else None
+            try:
+                usage = usage_meter.refresh() if usage_meter else None
+            except (OSError, sqlite3.Error):
+                usage = None
             now = time.monotonic()
-            if count == last_count and now - last_report < 10:
+            if count == last_count and usage == last_usage and now - last_report < 10:
                 time.sleep(2)
                 continue
             ticks = cpu_ticks()
@@ -116,10 +122,11 @@ def report_forever(endpoint=None, token=None, codex_home=None):
             report = json.dumps({"cpu": cpu, "memory": round(100 * (1 - ram_available / ram)),
                                  "disk": round(100 * disk.used / disk.total),
                                  "hardware": {**specs, "ram_bytes": ram}, "in_use": recent_input(),
-                                 "codex_active_main": main, "codex_active_subagents": children}).encode()
+                                 "codex_active_main": main, "codex_active_subagents": children,
+                                 "codex_usage": usage}).encode()
             with urlopen(Request(endpoint, data=report, headers=headers), timeout=5):
                 pass
-            last_report, last_count = now, count
+            last_report, last_count, last_usage = now, count, usage
         except (OSError, ValueError, KeyError):
             pass
         time.sleep(2 if counter else 10)
@@ -128,8 +135,17 @@ def report_forever(endpoint=None, token=None, codex_home=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True, type=Path)
-    config = json.loads(parser.parse_args().config.read_text(encoding="utf-8-sig"))
-    report_forever(config["endpoint"], config["token"], config.get("codex_home"))
+    config_path = parser.parse_args().config
+    config = json.loads(config_path.read_text(encoding="utf-8-sig"))
+    codex_home = config.get("codex_home")
+    usage_meter = None
+    if codex_home and "codex_usage_since" in config:
+        if __package__:
+            from .codex_usage import UsageMeter
+        else:
+            from codex_usage import UsageMeter
+        usage_meter = UsageMeter(codex_home, config_path.with_name("codex-usage.sqlite3"), config["codex_usage_since"])
+    report_forever(config["endpoint"], config["token"], codex_home, usage_meter)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,257 @@
+"""Accumulate local Codex model-usage receipts without retaining chat content."""
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import time
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}")
+CALLS = {"function_call", "custom_tool_call", "local_shell_call", "mcp_tool_call"}
+OUTPUTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output", "mcp_tool_call_output"}
+DISCONTINUITIES = {"task_started", "task_complete", "turn_aborted", "stream_error", "error", "user_message",
+                   "thread_settings_applied"}
+MARKERS = tuple(f'"{name}"'.encode() for name in
+                CALLS | OUTPUTS | DISCONTINUITIES | {"turn_context", "token_usage_record", "model_reroute", "message"})
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS receipts (
+    since INTEGER NOT NULL, fingerprint TEXT NOT NULL, appeared REAL NOT NULL,
+    model TEXT NOT NULL, tokens INTEGER NOT NULL, output_sample INTEGER NOT NULL, seconds REAL NOT NULL,
+    PRIMARY KEY(since, fingerprint)
+);
+CREATE TABLE IF NOT EXISTS cursors (
+    since INTEGER NOT NULL, path TEXT NOT NULL, identity TEXT NOT NULL, offset INTEGER NOT NULL,
+    state TEXT NOT NULL, PRIMARY KEY(since, path)
+);
+CREATE TABLE IF NOT EXISTS model_totals (
+    since INTEGER NOT NULL, model TEXT NOT NULL, calls INTEGER NOT NULL, tokens INTEGER NOT NULL,
+    output_sample INTEGER NOT NULL, seconds REAL NOT NULL,
+    PRIMARY KEY(since, model)
+);
+CREATE TRIGGER IF NOT EXISTS sum_receipts AFTER INSERT ON receipts BEGIN
+    INSERT INTO model_totals VALUES (new.since,new.model,1,new.tokens,new.output_sample,new.seconds)
+    ON CONFLICT(since,model) DO UPDATE SET calls=calls+1, tokens=tokens+new.tokens,
+        output_sample=output_sample+new.output_sample, seconds=seconds+new.seconds;
+END;
+"""
+
+
+def model_name(value):
+    return value if isinstance(value, str) and MODEL.fullmatch(value) else "unknown"
+
+
+def token_value(value, key):
+    if not isinstance(value, dict):
+        return None
+    tokens = value.get(key)
+    return tokens if type(tokens) is int and 0 <= tokens <= 2**53 - 1 else None
+
+
+def timestamp(value):
+    if not isinstance(value, str):
+        return None
+    value = re.sub(r"(\.\d{6})\d+", r"\1", value)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.timestamp() if parsed.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+class Rollout:
+    def __init__(self, saved=None, model=None):
+        saved = saved or {}
+        self.model = saved.get("model", model_name(model))
+        self.turn = saved.get("turn")
+        self.previous = saved.get("previous")
+        self.pending = set(saved.get("pending", []))
+        self.expected = set(saved.get("expected", []))
+        self.ready = saved.get("ready")
+        self.uncertain = saved.get("uncertain", False)
+
+    def state(self):
+        return json.dumps({"model": self.model, "turn": self.turn, "previous": self.previous,
+                           "pending": sorted(self.pending), "expected": sorted(self.expected),
+                           "ready": self.ready, "uncertain": self.uncertain}, separators=(",", ":"))
+
+    def reset(self):
+        self.previous = None
+        self.pending.clear()
+        self.expected.clear()
+        self.ready = None
+        self.uncertain = False
+
+    def observe(self, record, since):
+        kind, payload = record.get("type"), record.get("payload")
+        if not isinstance(payload, dict):
+            return None
+        if kind == "turn_context":
+            turn, model = payload.get("turn_id"), model_name(payload.get("model"))
+            if turn != self.turn or model != self.model:
+                self.reset()
+            self.turn, self.model = turn, model
+        elif kind == "event_msg":
+            event = payload.get("type")
+            if event == "model_reroute":
+                model = model_name(payload.get("to_model"))
+                if model != "unknown" and model != self.model:
+                    self.reset()
+                    self.model = model
+            elif event in DISCONTINUITIES:
+                self.reset()
+        elif kind == "response_item":
+            if payload.get("type") == "message" and payload.get("role") == "user":
+                self.reset()
+            else:
+                self.tool(payload, record.get("timestamp"))
+        elif kind == "token_usage_record":
+            return self.receipt(payload, record.get("timestamp"), since)
+        return None
+
+    def tool(self, payload, stamp):
+        kind, call_id = payload.get("type"), payload.get("call_id")
+        if kind not in CALLS and kind not in OUTPUTS:
+            return
+        if not isinstance(call_id, str) or not call_id:
+            self.uncertain = True
+            return
+        if kind in CALLS:
+            self.pending.add(call_id)
+            return
+        self.pending.discard(call_id)
+        when = timestamp(stamp)
+        if call_id in self.expected and when is not None and self.ready is not None:
+            self.expected.remove(call_id)
+            self.ready = max(self.ready, when)
+        elif self.previous is not None:
+            self.uncertain = True
+
+    def receipt(self, payload, stamp, since):
+        ident = payload.get("response_id")
+        appeared = timestamp(stamp)
+        tokens = token_value(payload.get("usage"), "total_tokens")
+        output = token_value(payload.get("usage"), "output_tokens")
+        turn_total = token_value(payload.get("turn_token_usage"), "total_tokens")
+        turn = payload.get("turn_id")
+        thread = payload.get("thread_id")
+        if not isinstance(ident, str) or not ident or appeared is None or tokens is None:
+            self.uncertain = True
+            return None
+        if self.previous and self.previous["id"] == ident:
+            return None
+        seconds = 0
+        if (self.previous and self.ready is not None and self.ready >= since and not self.expected
+                and not self.uncertain and turn and turn == self.previous["turn"]
+                and thread and thread == self.previous["thread"] and self.model == self.previous["model"]
+                and turn_total is not None and self.previous["total"] is not None
+                and turn_total - self.previous["total"] == tokens and output
+                and appeared > self.ready):
+            seconds = appeared - self.ready
+        self.previous = {"id": ident, "turn": turn, "thread": thread, "model": self.model, "total": turn_total}
+        self.expected, self.pending = self.pending, set()
+        self.ready = appeared
+        self.uncertain = False
+        if appeared < since:
+            return None
+        key = hashlib.sha256(ident.encode()).hexdigest()
+        return since, key, appeared, self.model, tokens, output if seconds else 0, seconds
+
+
+class UsageMeter:
+    def __init__(self, home, ledger, since):
+        if type(since) is not int or since <= 0:
+            raise ValueError("codex_usage_since must be a Unix timestamp")
+        self.home = Path(home).resolve()
+        self.ledger = Path(ledger)
+        self.since = since
+        self.scan_since = since
+        self.roots = [(self.home / name).resolve() for name in ("sessions", "archived_sessions")]
+        self.initialized = False
+
+    def rollouts(self):
+        state = (self.home / "state_5.sqlite").as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(state, uri=True, timeout=1)) as db:
+            db.execute("PRAGMA query_only=ON")
+            history = self.home / "thread_history_1.sqlite"
+            if history.is_file():
+                db.execute("ATTACH DATABASE ? AS history", (history.as_uri() + "?mode=ro",))
+                active = """OR threads.id IN (
+                    SELECT turn.thread_id FROM history.thread_turns AS turn
+                    WHERE turn.status='inProgress' AND NOT EXISTS (
+                        SELECT 1 FROM history.thread_turns AS later
+                        WHERE later.thread_id=turn.thread_id AND later.rollout_ordinal>turn.rollout_ordinal)
+                )"""
+            else:
+                active = ""
+            return db.execute(f"""
+                SELECT rollout_path, model FROM threads
+                WHERE rollout_path IS NOT NULL AND rollout_path<>'' AND (updated_at>=? {active})
+            """, (self.scan_since,)).fetchall()
+
+    def confined_path(self, filename):
+        path = Path(filename).resolve()
+        if path.suffix == ".jsonl" and any(root in path.parents for root in self.roots):
+            return path
+        return None
+
+    def read_stream(self, db, path, stream, recorded_model):
+        stat = os.fstat(stream.fileno())
+        identity = f"{stat.st_dev}:{stat.st_ino}"
+        checkpoint = db.execute(
+            "SELECT identity,offset,state FROM cursors WHERE since=? AND path=?",
+            (self.since, str(path))).fetchone()
+        origin, offset, previous = checkpoint or (identity, 0, None)
+        if origin != identity or offset > stat.st_size:
+            offset, previous = 0, None
+        rollout = Rollout(json.loads(previous) if previous else None, recorded_model)
+        stream.seek(offset)
+        while line := stream.readline():
+            if not line.endswith(b"\n"):
+                break
+            offset = stream.tell()
+            head = line[:256]
+            if not any(marker in head for marker in MARKERS):
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, UnicodeError):
+                rollout.uncertain = True
+                continue
+            receipt = rollout.observe(record, self.since) if isinstance(record, dict) else None
+            if receipt:
+                db.execute("INSERT OR IGNORE INTO receipts VALUES (?,?,?,?,?,?,?)", receipt)
+        updated = (identity, offset, rollout.state())
+        if updated != checkpoint:
+            db.execute("""INSERT OR REPLACE INTO cursors
+                          (since,path,identity,offset,state) VALUES (?,?,?,?,?)""",
+                       (self.since, str(path), *updated))
+
+    def refresh(self, now=None):
+        now = time.time() if now is None else now
+        rows = self.rollouts()
+        with closing(sqlite3.connect(self.ledger, timeout=2)) as db, db:
+            if not self.initialized:
+                db.executescript(SCHEMA)
+                self.initialized = True
+            for filename, model in rows:
+                try:
+                    path = self.confined_path(filename)
+                    if path:
+                        with path.open("rb") as stream:
+                            self.read_stream(db, path, stream, model)
+                except FileNotFoundError:
+                    continue
+            calls, tokens, output, seconds = db.execute(
+                """SELECT COALESCE(SUM(calls),0),COALESCE(SUM(tokens),0),
+                          COALESCE(SUM(output_sample),0),COALESCE(SUM(seconds),0)
+                   FROM model_totals WHERE since=?""",
+                (self.since,)).fetchone()
+            top = db.execute("""SELECT model FROM model_totals WHERE since=? AND model<>'unknown'
+                              ORDER BY calls DESC,tokens DESC,model LIMIT 1""", (self.since,)).fetchone()
+        self.scan_since = max(self.since, int(now) - 60)
+        return {"since": self.since, "tokens": tokens, "calls": calls,
+                "top_model": top[0] if top else None, "tps": round(output / seconds, 2) if seconds else None}
