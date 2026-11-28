@@ -1,31 +1,92 @@
-"""Report aggregate Linux device utilization to the task board."""
+"""Report aggregate device utilization and specs to the task board."""
+import argparse
+import csv
+import ctypes
 import json
 import os
 import shutil
+import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
 def cpu_ticks():
+    if os.name == "nt":
+        from ctypes.wintypes import FILETIME
+
+        idle, kernel, user = FILETIME(), FILETIME(), FILETIME()
+        if not ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            raise OSError("Windows CPU counters unavailable")
+        ticks = [(field.dwHighDateTime << 32) + field.dwLowDateTime for field in (idle, kernel, user)]
+        return ticks[1] + ticks[2], ticks[0]
     with Path("/proc/stat").open() as stream:
         fields = [int(value) for value in stream.readline().split()[1:9]]
     return sum(fields), fields[3] + fields[4]
 
 
-def memory_used():
+def memory_stats():
+    if os.name == "nt":
+        class MemoryStatus(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                        *[(field, ctypes.c_uint64) for field in ("total", "available", "page_total", "page_available",
+                                                               "virtual_total", "virtual_available", "extended")]]
+
+        status = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            raise OSError("Windows memory counters unavailable")
+        return status.total, status.available
+
     values = {}
     for line in Path("/proc/meminfo").read_text().splitlines():
         name, _, value = line.partition(":")
         if name in ("MemTotal", "MemAvailable"):
-            values[name] = int(value.split()[0])
-    return round(100 * (1 - values["MemAvailable"] / values["MemTotal"]))
+            values[name] = int(value.split()[0]) * 1024
+    return values["MemTotal"], values["MemAvailable"]
 
 
-def report_forever():
-    endpoint = os.environ["TASKBOARD_TELEMETRY_URL"]
-    headers = {"Authorization": "Bearer " + os.environ["TASKBOARD_TELEMETRY_TOKEN"],
-               "Content-Type": "application/json"}
+def recent_input():
+    if os.name != "nt":
+        return None
+
+    class LastInput(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint32), ("time", ctypes.c_uint32)]
+
+    status = LastInput(size=ctypes.sizeof(LastInput))
+    if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(status)):
+        return None
+    elapsed = (ctypes.windll.kernel32.GetTickCount() - status.time) & 0xffffffff
+    return elapsed <= 300_000
+
+
+def gpu_specs():
+    try:
+        query = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if query.returncode:
+        return []
+    result = []
+    for row in csv.reader(query.stdout.splitlines(), skipinitialspace=True):
+        if len(row) == 2 and row[0].strip():
+            amount = row[1].strip()
+            result.append({"name": row[0].strip()[:120],
+                           "vram_bytes": int(amount) * 1024 * 1024 if amount.isascii() and amount.isdecimal() else None})
+    return result
+
+
+def report_forever(endpoint=None, token=None):
+    endpoint = endpoint or os.environ["TASKBOARD_TELEMETRY_URL"]
+    token = token or os.environ["TASKBOARD_TELEMETRY_TOKEN"]
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "::1")):
+        raise ValueError("Device telemetry requires HTTPS or the local service")
+    headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+    specs = {"vcpu": os.cpu_count(), "gpus": gpu_specs()}
+    disk_path = Path(os.environ.get("SystemRoot", "C:/Windows")).anchor if os.name == "nt" else "/"
     previous = None
     while True:
         try:
@@ -35,11 +96,24 @@ def report_forever():
                 cpu = round(100 * (1 - (ticks[1] - previous[1]) / (ticks[0] - previous[0])))
                 cpu = max(0, min(100, cpu))
             previous = ticks
-            disk = shutil.disk_usage("/")
-            report = json.dumps({"cpu": cpu, "memory": memory_used(),
-                                 "disk": round(100 * disk.used / disk.total)}).encode()
+            disk = shutil.disk_usage(disk_path)
+            ram, ram_available = memory_stats()
+            report = json.dumps({"cpu": cpu, "memory": round(100 * (1 - ram_available / ram)),
+                                 "disk": round(100 * disk.used / disk.total),
+                                 "hardware": {**specs, "ram_bytes": ram}, "in_use": recent_input()}).encode()
             with urlopen(Request(endpoint, data=report, headers=headers), timeout=5):
                 pass
         except (OSError, ValueError, KeyError):
             pass
         time.sleep(10)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    config = json.loads(parser.parse_args().config.read_text(encoding="utf-8-sig"))
+    report_forever(config["endpoint"], config["token"])
+
+
+if __name__ == "__main__":
+    main()

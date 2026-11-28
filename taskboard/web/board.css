@@ -139,11 +139,28 @@ progress::-webkit-progress-bar { background: #e9efeb; }
 progress::-webkit-progress-value { background: #32846b; }
 progress::-moz-progress-bar { background: #32846b; }
 .assigned { display: grid; gap: 4px; margin-bottom: 10px; font-size: .87rem; overflow-wrap: anywhere; }
-.machine-form { grid-template-columns: minmax(0,1fr) minmax(0,1fr) auto; align-items: end; }
+.machine-form { grid-template-columns: minmax(0,1fr) minmax(0,1fr) minmax(112px,.45fr) auto; align-items: end; }
 .machine-form .fail { grid-column: 1/-1; }
 .badge.online { background: #dff2e6; color: #27593d; }
+.badge.reporting { background: #dff2e6; color: #27593d; }
 .badge.busy { background: #e1f0fb; color: #20526f; }
 .badge.conflict, .badge.setup { background: #fff0d5; color: #704b11; }
+.card-step { display: grid; gap: 3px; padding: 7px 9px; background: #edf5f0; border-radius: 6px; font-size: .87rem; }
+.card-step small, .key-activity { color: #315f50; }
+.step-list { padding-left: 24px; margin: 0; display: grid; gap: 7px; }
+.step-list li { padding: 8px 9px; background: #f1f5f3; border-radius: 7px; overflow-wrap: anywhere; }
+.step-list li small { margin-left: 8px; color: var(--muted); }
+.step-list .step-active { background: #e1f0fb; }
+.step-list .step-done { background: #e6f3eb; }
+.step-editor { display: grid; gap: 8px; }
+.step-editor-row { display: grid; grid-template-columns: minmax(0,1fr) minmax(95px,20%) auto; align-items: end; gap: 8px; }
+.step-editor-row select, .step-editor-row input { min-width: 0; }
+.device-specs { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; margin: 0 0 10px; }
+.device-specs div { min-width: 0; background: #eef4f1; border-radius: 7px; padding: 8px 9px; }
+.device-specs dt { color: var(--muted); font-size: .78rem; }
+.device-specs dd { margin: 0; font-size: .9rem; overflow-wrap: anywhere; }
+.device-specs .gpu-spec { grid-column: 1/-1; }
+.gpu-spec small { display: block; color: var(--muted); }
 @media (max-width: 900px) {
   .columns, .devices { grid-template-columns: repeat(2,minmax(0,1fr)); }
 }

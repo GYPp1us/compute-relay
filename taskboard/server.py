@@ -31,14 +31,17 @@ MAX_BODY = 256 * 1024
 ACTIVE_RUNS = ("submitting", "pending", "running")
 WORKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 AGENT_WINDOW = 120
+STEP_STATES = {"pending", "active", "done"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machines (
     id TEXT PRIMARY KEY, label TEXT NOT NULL, worker_name TEXT NOT NULL UNIQUE,
-    cpu INTEGER, memory INTEGER, disk INTEGER, sampled REAL
+    cpu INTEGER, memory INTEGER, disk INTEGER, sampled REAL,
+    mode TEXT NOT NULL DEFAULT 'relay', hardware TEXT NOT NULL DEFAULT '{}', in_use INTEGER
 );
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, github TEXT NOT NULL,
     public_title TEXT NOT NULL DEFAULT '',
+    public_steps TEXT NOT NULL DEFAULT '[]', plan_revision INTEGER NOT NULL DEFAULT 0, plan_updated REAL,
     machine_id TEXT REFERENCES machines(id), estimate INTEGER,
     state TEXT NOT NULL DEFAULT 'waiting', note TEXT NOT NULL DEFAULT '',
     created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL DEFAULT 1
@@ -106,6 +109,46 @@ def display_estimate(state, value):
     return 0 if state == "waiting" and value is None else value
 
 
+def task_steps(value):
+    if not isinstance(value, list) or len(value) > 48:
+        raise Problem(400, "步骤必须是列表，最多可以添加 48 项")
+    steps = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise Problem(400, "步骤格式无效")
+        label = field(item, "label", 180)
+        state = field(item, "state", 20)
+        if not label or "\n" in label or "\r" in label or state not in STEP_STATES:
+            raise Problem(400, "请输入步骤名称和有效状态")
+        steps.append({"label": label, "state": state})
+    return steps
+
+
+def hardware_info(value):
+    if not isinstance(value, dict):
+        raise Problem(400, "设备规格格式无效")
+    result = {}
+    for key in ("vcpu", "ram_bytes"):
+        number = value.get(key)
+        if number is not None:
+            if type(number) is not int or not 0 < number <= 2**50:
+                raise Problem(400, "设备规格必须是正整数")
+            result[key] = number
+    gpus = value.get("gpus", [])
+    if not isinstance(gpus, list) or len(gpus) > 32:
+        raise Problem(400, "GPU 列表格式无效")
+    result["gpus"] = []
+    for gpu in gpus:
+        if not isinstance(gpu, dict):
+            raise Problem(400, "GPU 格式无效")
+        label = field(gpu, "name", 120)
+        memory = gpu.get("vram_bytes")
+        if not label or (memory is not None and (type(memory) is not int or not 0 <= memory <= 2**50)):
+            raise Problem(400, "GPU 名称或显存容量无效")
+        result["gpus"].append({"name": label, "vram_bytes": memory})
+    return result
+
+
 class Board:
     def __init__(self):
         self.root = Path(os.environ.get("TASKBOARD_DATA", "taskboard-data")).resolve()
@@ -130,9 +173,16 @@ class Board:
             db.executescript(SCHEMA)
             columns = {column["name"] for column in db.execute("PRAGMA table_info(tasks)")}
             for name, definition in (("public_title", "TEXT NOT NULL DEFAULT ''"),
-                                     ("machine_id", "TEXT REFERENCES machines(id)"), ("estimate", "INTEGER")):
+                                     ("machine_id", "TEXT REFERENCES machines(id)"), ("estimate", "INTEGER"),
+                                     ("public_steps", "TEXT NOT NULL DEFAULT '[]'"),
+                                     ("plan_revision", "INTEGER NOT NULL DEFAULT 0"), ("plan_updated", "REAL")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
+            columns = {column["name"] for column in db.execute("PRAGMA table_info(machines)")}
+            for name, definition in (("mode", "TEXT NOT NULL DEFAULT 'relay'"),
+                                     ("hardware", "TEXT NOT NULL DEFAULT '{}'"), ("in_use", "INTEGER")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE machines ADD COLUMN {name} {definition}")
             db.execute("INSERT OR IGNORE INTO machines(id,label,worker_name) VALUES (?,?,?)",
                        (secrets.token_hex(16), "LA 执行节点", self.target))
             for pending in db.execute("SELECT id, task_id FROM runs WHERE state='submitting'").fetchall():
@@ -220,7 +270,8 @@ class Board:
         state = self.progress_state(task["state"])
         return {"title": task["public_title"] or "任务进度", "state": state,
                 "estimate": display_estimate(state, task["estimate"]),
-                "updated": latest["created"] if latest else task["created"],
+                "updated": max(latest["created"] if latest else task["created"], task["plan_updated"] or 0),
+                "steps": json.loads(task["public_steps"]), "plan_revision": task["plan_revision"],
                 "updates": updates, "share_url": self.progress_link(task_id)}
 
     def detail(self, task_id):
@@ -229,6 +280,7 @@ class Board:
             task = dict(self.task(db, task_id))
             task["state"] = self.progress_state(task["state"])
             task["estimate"] = display_estimate(task["state"], task["estimate"])
+            task["steps"] = json.loads(task.pop("public_steps"))
             machine = db.execute("SELECT label FROM machines WHERE id=?", (task["machine_id"],)).fetchone()
             task["machine_label"] = machine["label"] if machine else None
             task.pop("note")
@@ -353,6 +405,30 @@ class Board:
         self.notify()
         return {"id": update_id}
 
+    def set_plan(self, task_id, data, owner):
+        revision = data.get("revision")
+        if type(revision) is not int or revision < 0 or not ({"steps", "public_title"} & data.keys()):
+            raise Problem(400, "请提供版本和公开名称或步骤")
+        if "public_title" in data and not owner:
+            raise Problem(403, "公开名称只能由管理端修改")
+        title = field(data, "public_title", 180) if "public_title" in data else None
+        steps = task_steps(data["steps"]) if "steps" in data else None
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            task = self.task(db, task_id)
+            if revision != task["plan_revision"]:
+                raise Problem(409, "公开步骤已更新，请先读取最新版本")
+            title = title if title is not None else task["public_title"]
+            packed = json.dumps(steps, ensure_ascii=False) if steps is not None else task["public_steps"]
+            if title == task["public_title"] and packed == task["public_steps"]:
+                return {"revision": revision}
+            now = time.time()
+            db.execute("""UPDATE tasks SET public_title=?,public_steps=?,plan_revision=?,plan_updated=?,updated=?
+                          WHERE id=?""", (title, packed, revision + 1, now, now, task_id))
+            self.touch(db, task_id)
+        self.notify()
+        return {"revision": revision + 1}
+
     def add_inputs(self, task_id, data):
         ids = file_ids(data)
         if not ids:
@@ -412,14 +488,19 @@ class Board:
             "SELECT DISTINCT target FROM runs WHERE state IN ('submitting','pending','running')")}
         result = []
         for row in db.execute("SELECT * FROM machines ORDER BY label, id"):
+            fresh = row["sampled"] is not None and time.time() - row["sampled"] <= 45
             state, _ = self.worker_status(workers, row["worker_name"])
+            if row["mode"] == "reporter":
+                state = "reporting" if fresh else "offline"
             if state == "online" and row["worker_name"] in busy:
                 state = "busy"
-            fresh = row["sampled"] is not None and time.time() - row["sampled"] <= 45
             info = {"label": row["label"], "state": state,
+                    "hardware": json.loads(row["hardware"]),
+                    "in_use": bool(row["in_use"]) if fresh and row["in_use"] is not None else None,
                     **{key: row[key] if fresh else None for key in ("cpu", "memory", "disk", "sampled")}}
             if not public:
-                info.update(id=row["id"], worker_name=row["worker_name"], default=row["worker_name"] == self.target)
+                info.update(id=row["id"], worker_name=row["worker_name"], mode=row["mode"],
+                            default=row["worker_name"] == self.target)
             result.append(info)
         return result
 
@@ -430,7 +511,7 @@ class Board:
             working_agents = db.execute("SELECT COUNT(*) FROM agent_activity WHERE seen>?",
                                         (time.time() - AGENT_WINDOW,)).fetchone()[0]
             tasks = []
-            for row in db.execute("""SELECT id,title,public_title,state,machine_id,estimate,created,updated,
+            for row in db.execute("""SELECT id,title,public_title,public_steps,state,machine_id,estimate,created,updated,
                 (SELECT body FROM updates WHERE task_id=tasks.id AND kind='progress' AND trim(body)<>''
                  ORDER BY id DESC LIMIT 1) AS note
                 FROM tasks ORDER BY updated DESC, id"""):
@@ -438,6 +519,12 @@ class Board:
                 task = {"id": row["id"], "title": row["title"] if owner else row["public_title"] or "任务进度",
                         "state": state, "estimate": display_estimate(state, row["estimate"]),
                         "share_url": self.progress_link(row["id"])}
+                steps = json.loads(row["public_steps"])
+                current = next((step for step in steps if step["state"] == "active"), None)
+                upcoming = next((step for step in steps if step["state"] == "pending"), None)
+                task.update(step=(current or upcoming) if state != "completed" else None,
+                            steps_done=sum(step["state"] == "done" for step in steps),
+                            steps_total=len(steps))
                 if public or owner:
                     task["note"] = first_line(row["note"] or "")
                 if not public:
@@ -453,12 +540,13 @@ class Board:
     def add_machine(self, data):
         label = field(data, "label", 80)
         name = field(data, "worker_name", 64)
-        if not label or not WORKER_NAME.fullmatch(name):
+        mode = field(data, "mode", 16) or "relay"
+        if not label or not WORKER_NAME.fullmatch(name) or mode not in ("relay", "reporter"):
             raise Problem(400, "请输入显示名称和有效的 Relay 节点名")
         ident = secrets.token_hex(16)
         with self.db() as db:
             try:
-                db.execute("INSERT INTO machines(id,label,worker_name) VALUES (?,?,?)", (ident, label, name))
+                db.execute("INSERT INTO machines(id,label,worker_name,mode) VALUES (?,?,?,?)", (ident, label, name, mode))
             except sqlite3.IntegrityError:
                 raise Problem(409, "这个 Relay 节点已录入") from None
         return {"id": ident}
@@ -467,9 +555,14 @@ class Board:
         if not self.matches(token, "telemetry", name):
             raise Problem(401, "设备凭证无效")
         values = [percentage(data[key]) if data.get(key) is not None else None for key in ("cpu", "memory", "disk")]
+        in_use = data.get("in_use")
+        if in_use is not None and type(in_use) is not bool:
+            raise Problem(400, "使用状态必须是布尔值")
+        hardware = json.dumps(hardware_info(data["hardware"]), ensure_ascii=False) if "hardware" in data else None
         with self.db() as db:
-            updated = db.execute("UPDATE machines SET cpu=?,memory=?,disk=?,sampled=? WHERE worker_name=?",
-                                 (*values, time.time(), name))
+            updated = db.execute("""UPDATE machines SET cpu=?,memory=?,disk=?,sampled=?,in_use=?,
+                                      hardware=COALESCE(?,hardware) WHERE worker_name=?""",
+                                 (*values, time.time(), in_use, hardware, name))
             if not updated.rowcount:
                 raise Problem(404, "设备未录入")
         return {"ok": True}
@@ -515,7 +608,9 @@ class Board:
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             task = self.task(db, task_id)
-            machine = db.execute("SELECT worker_name FROM machines WHERE id=?", (task["machine_id"],)).fetchone()
+            machine = db.execute("SELECT worker_name,mode FROM machines WHERE id=?", (task["machine_id"],)).fetchone()
+            if machine and machine["mode"] == "reporter":
+                raise Problem(409, "这台设备当前用于状态上报")
             target = machine["worker_name"] if machine else self.target
             state, worker = self.worker_status(workers, target)
             if not worker:
@@ -765,6 +860,8 @@ class Handler(BaseHTTPRequestHandler):
             if not get and role in SUBMIT_ROLES:
                 return self.reply(201, board.create(self.data(), role))
         if task_id and scheduling and not get:
+            if path[3:] == ["plan"]:
+                return self.reply(200, board.set_plan(task_id, self.data(), owner))
             if path[3:] == ["machine"]:
                 return self.reply(200, board.bind(task_id, self.data()))
             if path[3:] == ["estimate"]:

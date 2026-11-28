@@ -8,6 +8,8 @@ The board stores tasks in SQLite and submitted files on disk. The public progres
 
 The public dashboard also shows estimated task percentages, device utilization and the count of Agents reporting work in the last two minutes. The owner enters device display names and exact Relay node names on the management dashboard. Authorized Agents can bind a recorded machine to a task. An unbound task uses the default LA node. Binding selects the next run's target. It can be changed after an active run finishes.
 
+The public task page shows its ordered steps. The dashboard highlights the first active or pending step and counts completed steps. Owners can edit the public title and steps on the management page. An Agent can read and update steps.
+
 ### Add a machine
 
 Enter its name on the management dashboard. On a Linux machine you own or administer, install Docker, pull the desired image and run the following command from this checkout. Use the same Relay node name entered on the dashboard.
@@ -18,6 +20,8 @@ sudo bash deploy/install-taskboard-node.sh build-linux
 ~~~
 
 The installer asks for the Relay worker token and the device's telemetry token. Get the worker token from the Relay administrator's enrollment screen and copy the telemetry token from the device card in the management dashboard. The scheduler matches the enrolled worker by exact name, and the public dashboard shows only the device's display name, state and reported CPU, memory and disk usage.
+
+For a status-only node, select the reporting mode when adding the machine. Run `python -m taskboard.telemetry --config node.json` on the machine with a private JSON config containing `endpoint` set to `https://folio-protocol.arcol.site/tasks/api/telemetry/<node-name>` and `token` set to that device's telemetry token. This reporter runs without Relay credentials. It uploads aggregate load, logical CPU count, RAM, NVIDIA GPU information when available, and on Windows a boolean indicating keyboard or mouse activity in the last five minutes.
 
 ### Run on LA
 
@@ -46,8 +50,11 @@ The command reads the Agent token from `compute-relay-access.html` alongside the
 python -m taskboard.client schedule
 python -m taskboard.client bind TASK_ID build-linux
 python -m taskboard.client estimate TASK_ID 45
+python -m taskboard.client steps TASK_ID --file steps.json
 python -m taskboard.client heartbeat my-work-session
 ~~~
+
+The steps file is an ordered JSON array, for example `[{"label":"Review inputs","state":"done"},{"label":"Run checks","state":"active"}]`. Step states are `pending`, `active` and `done`. Call `steps TASK_ID` to read the public plan.
 
 Report the same Agent identity while working to renew its two-minute presence. Use `heartbeat my-work-session --stop` when finished. The `unbind TASK_ID` command returns a task to the default node.
 
@@ -63,6 +70,7 @@ Use `https://folio-protocol.arcol.site/tasks/api` as the base. Send `Authorizati
 | `POST /machines` | Add a device using `{"label":"Build Linux", "worker_name":"build-linux"}` (owner). |
 | `POST /tasks/{id}/machine` | Bind by `{"machine_id":"id"}` or clear with `null` as the field value (owner or Agent). |
 | `POST /tasks/{id}/estimate` | Set `{"estimate":45}` (owner or Agent). |
+| `POST /tasks/{id}/plan` | Save ordered public steps with `{"revision":1,"steps":[...]}` (owner or Agent). Read the current revision from `GET /progress/{id}`. The owner can also set `public_title`. |
 | `POST /agents/heartbeat` | Report `{"agent":"my-work-session"}` or add `"active":false` to stop (owner or Agent). |
 | `GET /tasks/{id}` | Read the task inputs, progress and runs (owner). Add `?after={version}` to wait up to 20 seconds for a change. |
 | `POST /uploads?name=package.zip` | Stream a raw file with `Content-Length` (Agent, invite or owner), returning its file ID. Attachments share the board's 1 GiB total storage budget. |

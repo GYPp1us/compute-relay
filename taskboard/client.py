@@ -133,7 +133,14 @@ def schedule(args):
         return request(base, token, "scheduler")
     if args.command == "heartbeat":
         return json_post(base, token, "agents/heartbeat", {"agent": args.agent, "active": not args.stop})
-    task = "tasks/" + task_key(args.task)
+    ident = task_key(args.task)
+    task = "tasks/" + ident
+    if args.command == "steps":
+        plan = request(base, token, "progress/" + ident)
+        if not args.file:
+            return {"revision": plan["plan_revision"], "steps": plan["steps"]}
+        steps = json.loads(args.file.read_text(encoding="utf-8-sig"))
+        return json_post(base, token, task + "/plan", {"revision": plan["plan_revision"], "steps": steps})
     if args.command == "estimate":
         return json_post(base, token, task + "/estimate", {"estimate": args.percent}, expected=201)
     machine_id = None
@@ -167,6 +174,9 @@ def main():
     estimate = sub.add_parser("estimate", help="Set the estimated percentage for a task")
     estimate.add_argument("task")
     estimate.add_argument("percent", type=int)
+    steps = sub.add_parser("steps", help="Read or replace a task's public steps")
+    steps.add_argument("task")
+    steps.add_argument("--file", type=Path, help="JSON array of steps, ordered as shown publicly")
     heartbeat = sub.add_parser("heartbeat", help="Report a working Agent identity")
     heartbeat.add_argument("agent")
     heartbeat.add_argument("--stop", action="store_true", help="Stop reporting work for this identity")

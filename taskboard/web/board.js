@@ -22,7 +22,7 @@ if (incoming) history.replaceState(null, "", location.pathname + location.search
 const states = {
   waiting: ["◷", "等待启动"], working: ["◉", "进行中"], reply: ["◆", "等反馈"], completed: ["✓", "已完成"],
   submitting: ["◷", "正在提交"], pending: ["◷", "等待节点"], running: ["◉", "运行中"],
-  online: ["●", "在线"], busy: ["●", "执行中"], offline: ["○", "离线"],
+  online: ["●", "在线"], busy: ["●", "执行中"], offline: ["○", "离线"], reporting: ["●", "状态在线"],
   setup: ["◷", "待配置"], conflict: ["!", "节点重名"], unavailable: ["?", "调度器暂不可用"],
   done: ["✓", "运行结束"], error: ["!", "运行失败"], unknown: ["?", "状态待核对"],
 };
@@ -183,6 +183,8 @@ function showNew(owner) {
 }
 
 const taskStates = ["waiting", "working", "reply", "completed"];
+const stepStates = {pending: "待开始", active: "进行中", done: "已完成"};
+const gigabytes = bytes => Number.isFinite(bytes) ? (bytes / 1073741824).toLocaleString("zh-CN", {maximumFractionDigits: 1}) + " GiB" : "—";
 
 function meter(label, value) {
   if (!Number.isInteger(value)) return '<div class="meter-label"><span>' + label + '</span><span>—</span></div>';
@@ -190,9 +192,19 @@ function meter(label, value) {
     '%</strong></div><progress aria-label="' + label + '" max="100" value="' + value + '"></progress>';
 }
 
+function hardwareSummary(machine) {
+  const hardware = machine.hardware || {};
+  if (!hardware.vcpu && !hardware.ram_bytes && !hardware.gpus?.length) return "";
+  return '<dl class="device-specs"><div><dt>vCPU</dt><dd>' + (hardware.vcpu || "—") +
+    '</dd></div><div><dt>RAM</dt><dd>' + gigabytes(hardware.ram_bytes) + "</dd></div>" +
+    (hardware.gpus || []).map(gpu => '<div class="gpu-spec"><dt>GPU</dt><dd>' +
+      escapeText(gpu.name) + (gpu.vram_bytes == null ? "" : '<small>VRAM ' + gigabytes(gpu.vram_bytes) + '</small>') +
+      '</dd></div>').join("") + '</dl>';
+}
+
 function renderDashboard(data, owner) {
   const byId = new Map(data.machines.map(machine => [machine.id, machine]));
-  const online = data.machines.filter(machine => ["online", "busy"].includes(machine.state)).length;
+  const online = data.machines.filter(machine => ["online", "busy", "reporting"].includes(machine.state)).length;
   const working = data.tasks.filter(task => task.state === "working").length;
   const busy = data.machines.filter(machine => machine.state === "busy").length;
   document.querySelector("#metrics").innerHTML = [
@@ -210,6 +222,9 @@ function renderDashboard(data, owner) {
         const machine = byId.get(task.machine_id);
         return '<a class="work-card" href="' + href + '"><strong>' + escapeText(task.title) + '</strong>' +
           (task.note ? '<p>' + escapeText(task.note) + '</p>' : '') +
+          (task.step ? '<div class="card-step"><small>' + (task.step.state === "active" ? "当前步骤" : "下一步") +
+            '</small><span>' + escapeText(task.step.label) + "</span></div>" : "") +
+          (task.steps_total ? '<span class="hint">步骤 ' + task.steps_done + "/" + task.steps_total + " 完成</span>" : "") +
           (owner ? '<span class="hint">' + escapeText(machine?.label || "按默认节点调度") + '</span>' : '') +
           '<div class="meter">' + meter("估算进度", task.estimate) + '</div></a>';
       }).join("") : '<p class="lane-empty">暂无任务</p>') + "</div></section>";
@@ -220,6 +235,9 @@ function renderDashboard(data, owner) {
     return '<article class="device card"><div class="device-title"><h3>' + escapeText(machine.label) + '</h3>' +
       badge(machine.state) + '</div>' +
       (owner ? '<p class="hint">' + escapeText(machine.worker_name) + (machine.default ? " · 默认节点" : "") + '</p>' : '') +
+      hardwareSummary(machine) +
+      (typeof machine.in_use === "boolean" ? '<p class="hint key-activity">' +
+        (machine.in_use ? "近 5 分钟有键鼠操作" : "近 5 分钟无键鼠操作") + '</p>' : '') +
       '<div class="device-load">' + meter("CPU", machine.cpu) + meter("内存", machine.memory) +
       meter("磁盘", machine.disk) + '</div>' +
       '<p class="hint">' + (machine.sampled ? "采样 " + date(machine.sampled) : "等待负载上报") + '</p>' +
@@ -246,7 +264,9 @@ async function showDashboard(owner) {
       '<section class="card" id="machine-entry"><h2>录入设备</h2><form id="machine-form" class="machine-form">' +
       '<label>公开显示名称<input name="label" maxlength="80" required placeholder="例如 LA 构建节点"></label>' +
       '<label>Relay 节点名<input name="worker_name" list="node-names" maxlength="64" required placeholder="例如 build-linux">' +
-      '<datalist id="node-names"></datalist></label><div><button type="submit" class="button primary">录入设备</button></div>' +
+      '<datalist id="node-names"></datalist></label><label>用途<select name="mode">' +
+      '<option value="relay">执行作业</option><option value="reporter">上报状态</option></select></label>' +
+      '<div><button type="submit" class="button primary">录入设备</button></div>' +
       '<p class="fail" role="alert" hidden></p></form></section>' : '') + '</section>';
   let last = "";
   async function refresh() {
@@ -265,7 +285,7 @@ async function showDashboard(owner) {
   if (owner) {
     action(document.querySelector("#machine-form"), async form => {
       const data = new FormData(form);
-      await json("machines", {label: data.get("label"), worker_name: data.get("worker_name")});
+      await json("machines", {label: data.get("label"), worker_name: data.get("worker_name"), mode: data.get("mode")});
       form.reset();
       notice("设备已录入");
       await refresh();
@@ -310,6 +330,10 @@ function drawProgress(task) {
   document.querySelector("#task-meta").innerHTML = badge(task.state) +
     ' <span class="time">' + date(task.updated) + "</span>" +
     (Number.isInteger(task.estimate) ? '<span class="badge">估算 ' + task.estimate + '%</span>' : '');
+  document.querySelector("#steps").innerHTML = task.steps?.length ?
+    '<ol class="step-list">' + task.steps.map(step => '<li class="step-' + escapeText(step.state) +
+      '"><span>' + escapeText(step.label) + '</span><small>' + stepStates[step.state] + '</small></li>').join("") +
+      '</ol>' : '<p class="muted">等待步骤更新。</p>';
   document.querySelector("#history").innerHTML = task.updates.length ? task.updates.map(event =>
     '<article class="event"><div class="event-head">' + badge(event.state) +
     '<span class="time">' + date(event.created) + "</span></div>" + markdown(event.body) + "</article>"
@@ -319,6 +343,10 @@ function drawProgress(task) {
 function drawTask(task) {
   const open = new Set(Array.from(document.querySelectorAll("details[data-run][open]"), el => el.dataset.run));
   drawProgress(task);
+  const editor = document.querySelector("#plan-form");
+  if (editor.dataset.dirty !== "true" && editor.dataset.revision !== String(task.plan_revision)) {
+    fillPlan(editor, task);
+  }
   document.querySelector("#source").innerHTML = '<h2>任务内容</h2>' + markdown(task.body) +
     (task.github ? '<a class="link-block" href="' + escapeText(task.github) + '" target="_blank" rel="noopener noreferrer">' +
       escapeText(task.github) + "</a>" : "") + files(task.files);
@@ -330,6 +358,31 @@ function drawTask(task) {
     (run.output ? '<details data-run="' + run.id + '"' + (open.has(run.id) ? " open" : "") +
       '><summary>运行日志</summary><pre>' + escapeText(run.output) + "</pre></details>" : "") + "</div>"
   ).join("") : '<p class="hint">可把任务包交给 LA 节点运行。</p>';
+}
+
+function stepRow(step = {label: "", state: "pending"}) {
+  return '<div class="step-editor-row"><label>步骤<input data-step-label maxlength="180" required value="' +
+    escapeText(step.label) + '"></label><label>状态<select data-step-state>' +
+    Object.entries(stepStates).map(([value, name]) => '<option value="' + value + '"' +
+      (value === step.state ? " selected" : "") + '>' + name + '</option>').join("") +
+    '</select></label><button class="button" type="button" data-remove-step>移除</button></div>';
+}
+
+function fillPlan(form, task) {
+  form.elements.public_title.value = task.public_title || "";
+  form.querySelector("#step-editor").innerHTML = task.steps.map(stepRow).join("");
+  form.dataset.revision = String(task.plan_revision);
+  form.dataset.dirty = "false";
+}
+
+function planForm() {
+  return '<section class="card"><h2>公开步骤</h2><div id="steps"></div>' +
+    '<details><summary>编辑公开名称和步骤</summary><form id="plan-form">' +
+    '<label>公开名称<input name="public_title" maxlength="180" placeholder="选填"></label>' +
+    '<div id="step-editor" class="step-editor"></div><p class="fail" role="alert" hidden></p>' +
+    '<div class="buttons"><button type="button" class="button" data-add-step>添加步骤</button>' +
+    '<button type="button" class="button" data-reset-plan>读取最新步骤</button>' +
+    '<button type="submit" class="button primary">保存公开步骤</button></div></form></details></section>';
 }
 
 function detailForm() {
@@ -357,7 +410,8 @@ async function showTask(task) {
     '<a class="button" href="/tasks/t/' + taskId + '">查看公开进度</a>' +
     '<button id="share" class="button" type="button">复制进度链接</button></div></div>' +
     '<div class="grid"><div class="stack">' +
-    '<section class="card" id="source"></section><section class="card"><h2>进度记录</h2><div id="history"></div></section>' +
+    '<section class="card" id="source"></section>' + planForm() +
+    '<section class="card"><h2>进度记录</h2><div id="history"></div></section>' +
     '</div><aside class="stack">' + detailForm() +
     '<section class="card"><h2>算力运行</h2><p id="assigned-machine" class="hint"></p><div id="runs"></div>' + computeForm() + "</section></aside>" +
     "</div></section>";
@@ -368,6 +422,34 @@ async function showTask(task) {
   });
   drawTask(task);
   const prefix = "tasks/" + taskId + "/";
+  const editor = document.querySelector("#plan-form");
+  editor.addEventListener("input", () => { editor.dataset.dirty = "true"; });
+  editor.addEventListener("click", async event => {
+    if (event.target.closest("[data-add-step]")) {
+      const rows = editor.querySelector("#step-editor");
+      rows.insertAdjacentHTML("beforeend", stepRow());
+      rows.lastElementChild.querySelector("input").focus();
+      editor.dataset.dirty = "true";
+    } else if (event.target.closest("[data-remove-step]")) {
+      event.target.closest(".step-editor-row").remove();
+      editor.dataset.dirty = "true";
+    } else if (event.target.closest("[data-reset-plan]")) {
+      try {
+        fillPlan(editor, await json("tasks/" + taskId));
+        editor.querySelector(".fail").hidden = true;
+      } catch (error) { notice(error.message); }
+    }
+  });
+  action(editor, async form => {
+    const steps = Array.from(form.querySelectorAll(".step-editor-row"), row => ({
+      label: row.querySelector("[data-step-label]").value, state: row.querySelector("[data-step-state]").value
+    }));
+    const plan = await json(prefix + "plan", {revision: Number(form.dataset.revision),
+      public_title: form.elements.public_title.value, steps});
+    form.dataset.revision = String(plan.revision);
+    form.dataset.dirty = "false";
+    notice("公开步骤已更新");
+  });
   action(document.querySelector("#progress"), async form => {
     const data = new FormData(form);
     const estimate = data.get("estimate");
@@ -408,7 +490,8 @@ async function showPublic(task) {
   main.innerHTML = '<section class="narrow"><div class="heading"><div><h1></h1><div id="task-meta" class="buttons"></div></div>' +
     '<div class="buttons"><button id="share" class="button" type="button">复制进度链接</button>' +
     '<a class="button" href="/tasks/manage/' + taskId + '">管理此任务</a></div></div>' +
-    '<section class="card"><h2>进度记录</h2><div id="history"></div></section></section>';
+    '<div class="stack"><section class="card"><h2>公开步骤</h2><div id="steps"></div></section>' +
+    '<section class="card"><h2>进度记录</h2><div id="history"></div></section></div></section>';
   document.querySelector("#share").addEventListener("click", () => copy(current.share_url));
   drawProgress(task);
   while (true) {

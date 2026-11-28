@@ -193,6 +193,41 @@ class TaskBoardTest(unittest.TestCase):
         self.request("agents/heartbeat", agent, {"agent": "session-a", "active": False})
         self.assertEqual(self.request("dashboard")["working_agents"], 0)
 
+    def test_steps_and_public_title_are_separate_from_intake(self):
+        ident = self.request("tasks", self.invite, {"body": "Private package description"}, status=201)["id"]
+        agent = self.board.token("agent")
+        path = "tasks/" + ident + "/plan"
+        steps = [{"label": "Build sources", "state": "done"}, {"label": "Review warnings", "state": "active"}]
+        self.request(path, agent, {"revision": 0, "public_title": "Title"}, status=403)
+        self.request(path, self.invite, {"revision": 0, "steps": steps}, status=403)
+        self.request(path, self.owner, {"revision": 0, "public_title": "Public project"})
+        self.request(path, agent, {"revision": 1, "steps": steps})
+        self.request(path, agent, {"revision": 1, "steps": []}, status=409)
+        self.request(path, agent, {"revision": 2, "steps": [{"label": "", "state": "done"}]}, status=400)
+        progress = self.request("progress/" + ident)
+        self.assertEqual(progress["title"], "Public project")
+        self.assertEqual(progress["steps"], steps)
+        self.assertEqual(progress["plan_revision"], 2)
+        self.assertNotIn("body", progress)
+        card = self.request("dashboard")["tasks"][0]
+        self.assertEqual(card["step"], steps[1])
+        self.assertEqual((card["steps_done"], card["steps_total"]), (1, 2))
+
+    def test_status_only_device_shows_public_specs_and_cannot_run_jobs(self):
+        created = self.request("machines", self.owner, {
+            "label": "Main device", "worker_name": "my-desktop", "mode": "reporter",
+        }, status=201)
+        token = self.request("machines/" + created["id"] + "/telemetry", self.owner)["token"]
+        specs = {"vcpu": 16, "ram_bytes": 32 * 2**30, "gpus": [{"name": "Example GPU", "vram_bytes": 16 * 2**30}]}
+        self.request("telemetry/my-desktop", token, {"hardware": specs, "in_use": False, "cpu": 25})
+        machine = next(node for node in self.request("dashboard")["machines"] if node["label"] == "Main device")
+        self.assertEqual(machine["state"], "reporting")
+        self.assertEqual(machine["hardware"], specs)
+        self.assertIs(machine["in_use"], False)
+        ident = self.request("tasks", self.invite, {"body": "Fixture"}, status=201)["id"]
+        self.request("tasks/" + ident + "/machine", self.board.token("agent"), {"machine_id": created["id"]})
+        self.request("tasks/" + ident + "/runs", self.owner, {"command": "echo task"}, status=409)
+
 
 class ZipTest(unittest.TestCase):
     def test_zip_cannot_escape_the_workspace(self):
