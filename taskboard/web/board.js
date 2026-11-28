@@ -1,10 +1,12 @@
 "use strict";
 
 const base = "/tasks/";
+const refreshInterval = 20_000;
 const main = document.querySelector("#main");
 const nav = document.querySelector("#nav");
 const toast = document.querySelector("#toast");
 const page = location.pathname.slice(base.length).replace(/\/$/, "");
+const siteTitle = document.title;
 const taskId = page.match(/^(?:t|manage)\/([a-f0-9]{32})$/)?.[1];
 const manage = page === "manage" || page.startsWith("manage/");
 const publicTask = page.startsWith("t/");
@@ -188,7 +190,8 @@ function showNew(owner) {
   });
 }
 
-const taskStates = ["waiting", "working", "reply", "completed"];
+const taskStates = ["working", "reply", "waiting", "completed"];
+const onlineStates = new Set(["online", "busy", "reporting", "setup", "relay_busy"]);
 const stepStates = {pending: "待开始", active: "进行中", done: "已完成"};
 const gigabytes = bytes => Number.isFinite(bytes) ? (bytes / 1073741824).toLocaleString("zh-CN", {maximumFractionDigits: 1}) + " GiB" : "—";
 
@@ -212,23 +215,22 @@ function renderUsage(usage) {
   const number = value => Number.isFinite(value) ? compact.format(value) : "—";
   const time = value => usageClock.format(new Date(value * 1000));
   const status = document.querySelector("#usage-status");
-  status.textContent = usage ? (usage.live ? "实时同步" : "同步暂缓") : "等待上报";
-  status.classList.toggle("live", Boolean(usage?.live));
-  document.querySelector("#usage-context").textContent = usage ?
-    usage.label + " · 自 " + time(usage.since) + " 累计 · 更新于 " + time(usage.sampled) + "（北京时间）" : "";
+  status.hidden = Boolean(usage?.live);
+  status.textContent = usage ? "上报暂缓" : "等待上报";
+  document.querySelector("#usage-context").innerHTML = usage ?
+    '<span>' + escapeText(usage.label) + ' · ' + time(usage.since) + ' 起累计</span>' +
+    '<span>更新于 ' + time(usage.sampled) + '（北京时间）</span>' : "";
   document.querySelector("#usage-values").innerHTML = [
     ["总 Token", number(usage?.tokens), "累计输入与输出"],
     ["模型调用", number(usage?.calls), "有用量回执的响应"],
-    ["最多使用的模型", usage?.top_model || "—", "按调用次数", " usage-model"],
+    ["最常用模型", usage?.top_model || "—", "按调用次数", " usage-model"],
     ["累计平均 TPS", number(usage?.tps), "可信区间输出 Token / 秒"],
-  ].map(([label, value, hint, style = ""]) => '<article class="metric' + style + '"><span>' + label +
-    '</span><strong>' + escapeText(value) + '</strong><small>' + hint + '</small></article>').join("");
+  ].map(([label, value, hint, style = ""]) => '<div class="metric' + style + '"><span>' + label +
+    '</span><strong>' + escapeText(value) + '</strong><small>' + hint + '</small></div>').join("");
 }
 
-function renderDashboard(data, owner) {
-  const byId = new Map(data.machines.map(machine => [machine.id, machine]));
-  const online = data.machines.filter(machine =>
-    ["online", "busy", "reporting", "setup", "relay_busy"].includes(machine.state)).length;
+function renderOverview(data) {
+  const online = data.machines.filter(machine => onlineStates.has(machine.state)).length;
   const working = data.tasks.filter(task => task.state === "working").length;
   const busy = data.machines.filter(machine => machine.job_active).length;
   const codexCount = data.codex_active_agents;
@@ -236,87 +238,157 @@ function renderDashboard(data, owner) {
     ["进行中任务", working, "共 " + data.tasks.length + " 项"],
     ["活跃 Agent", codexCount ?? data.working_agents,
       Number.isInteger(codexCount) ?
-        "Codex 主代理 " + data.codex_active_main + " · 子代理 " + data.codex_active_subagents : "近两分钟有心跳"],
+        "<span>主代理 " + data.codex_active_main + "</span><span>子代理 " +
+        data.codex_active_subagents + "</span>" : "近两分钟有心跳"],
     ["设备在线", online + "/" + data.machines.length, busy + " 台正在执行"],
-  ].map(([label, count, hint]) => '<article class="metric"><span>' + label + '</span><strong>' +
-    count + '</strong><small>' + hint + '</small></article>').join("");
-  renderUsage(data.codex_usage);
+  ].map(([label, count, hint]) => '<div class="metric"><span>' + label + '</span><strong>' +
+    count + '</strong><small>' + hint + '</small></div>').join("");
+}
 
-  document.querySelector("#columns").innerHTML = taskStates.map(state => {
-    const cards = data.tasks.filter(task => task.state === state);
-    return '<section class="lane ' + state + '"><header>' + badge(state) + '<span>' + cards.length +
-      '</span></header><div class="lane-cards">' + (cards.length ? cards.map(task => {
-        const href = base + (owner ? "manage/" : "t/") + task.id;
-        const machine = byId.get(task.machine_id);
-        return '<a class="work-card" href="' + href + '"><strong>' + escapeText(task.title) + '</strong>' +
-          (task.note ? '<p>' + escapeText(task.note) + '</p>' : '') +
-          (task.step ? '<div class="card-step"><small>' + (task.step.state === "active" ? "当前步骤" : "下一步") +
-            '</small><span>' + escapeText(task.step.label) + "</span></div>" : "") +
-          (task.steps_total ? '<span class="hint">步骤 ' + task.steps_done + "/" + task.steps_total + " 完成</span>" : "") +
-          (owner ? '<span class="hint">' + escapeText(machine?.label || "按默认节点调度") + '</span>' : '') +
-          '<div class="meter">' + meter("估算进度", task.estimate) + '</div></a>';
-      }).join("") : '<p class="lane-empty">暂无任务</p>') + "</div></section>";
+function renderTaskLanes(tasks, machines, owner) {
+  const byId = new Map(machines.map(machine => [machine.id, machine.label]));
+  const board = document.querySelector("#columns");
+  const archive = board.querySelector("#completed-archive")?.open;
+  const active = board.contains(document.activeElement) ? document.activeElement : null;
+  const taskLink = active?.closest(".work-card")?.getAttribute("href");
+  const archiveFocused = active?.matches("#completed-archive summary");
+  const card = task => {
+    const href = base + (owner ? "manage/" : "t/") + task.id;
+    return '<a class="work-card" href="' + href + '"><h4>' + escapeText(task.title) +
+      '<span aria-hidden="true">›</span></h4>' +
+      (task.step ? '<div class="card-step"><small>' + (task.step.state === "active" ? "当前步骤" : "下一步") +
+        '</small><span>' + escapeText(task.step.label) + '</span></div>' : "") +
+      (task.note ? '<p>' + escapeText(task.note) + '</p>' : "") +
+      (owner ? '<span class="hint">' + escapeText(byId.get(task.machine_id) || "按默认节点调度") + '</span>' : "") +
+      '<div class="card-progress">' + (task.steps_total ?
+        '<small class="hint">已完成 ' + task.steps_done + '/' + task.steps_total + ' 步</small>' : '') +
+      '<div class="meter">' + meter("估算进度", task.estimate) + '</div></div></a>';
+  };
+  board.innerHTML = taskStates.map(state => {
+    const matches = tasks.filter(task => task.state === state);
+    const [first, ...older] = matches;
+    const archived = state === "completed" && older.length > 0;
+    return '<section class="lane ' + state + '" aria-labelledby="lane-' + state + '"><header><h3 id="lane-' + state +
+      '"><span aria-hidden="true">' + states[state][0] + '</span>' + states[state][1] +
+      '</h3><span class="lane-count">' + matches.length + '</span></header><div class="lane-cards">' +
+      (archived ? card(first) + '<details id="completed-archive"' + (archive ? ' open' : '') +
+        '><summary>其余 ' + older.length + ' 项已完成任务</summary><div class="lane-cards">' +
+        older.map(card).join("") + '</div></details>' : matches.map(card).join("") || '<p class="lane-empty">暂无任务</p>') +
+      '</div></section>';
   }).join("");
+  if (taskLink) {
+    Array.from(board.querySelectorAll(".work-card")).find(link => link.getAttribute("href") === taskLink)
+      ?.focus({preventScroll: true});
+  } else if (archiveFocused) {
+    board.querySelector("#completed-archive summary")?.focus({preventScroll: true});
+  }
+}
 
-  document.querySelector("#machines").innerHTML = data.machines.length ? data.machines.map(machine => {
-    const assigned = owner ? data.tasks.filter(task => task.machine_id === machine.id) : [];
+function renderMachineCards(machines, tasks, owner) {
+  const area = document.querySelector("#machines");
+  const focusedId = area.contains(document.activeElement) ? document.activeElement.dataset.telemetry : "";
+  const sorted = [...machines].sort((left, right) =>
+    Number(Boolean(right.sampled)) - Number(Boolean(left.sampled)) ||
+    Number(onlineStates.has(right.state)) - Number(onlineStates.has(left.state)));
+  area.innerHTML = sorted.length ? sorted.map(machine => {
+    const assigned = owner ? tasks.filter(task => task.machine_id === machine.id) : [];
+    const hasAgents = Number.isInteger(machine.codex_active_main) && Number.isInteger(machine.codex_active_subagents);
     return '<article class="device card"><div class="device-title"><h3>' + escapeText(machine.label) + '</h3>' +
       badge(machine.state) + '</div>' +
       (owner ? '<p class="hint">' + escapeText(machine.worker_name) + (machine.default ? " · 默认节点" : "") + '</p>' : '') +
       hardwareSummary(machine) +
-      (Number.isInteger(machine.codex_active_main) && Number.isInteger(machine.codex_active_subagents) ?
-        '<p class="hint">活跃 Codex 主代理 ' + machine.codex_active_main + ' · 子代理 ' +
-        machine.codex_active_subagents + '</p>' : '') +
-      (typeof machine.in_use === "boolean" ? '<p class="hint key-activity">' +
-        (machine.in_use ? "近 5 分钟有键鼠操作" : "近 5 分钟无键鼠操作") + '</p>' : '') +
-      (machine.state === "reporting" && machine.relay_online === false ? '<p class="hint">Relay 离线</p>' : '') +
+      '<div class="device-load">' + [["CPU", machine.cpu], ["内存", machine.memory], ["磁盘", machine.disk]]
+        .map(([label, value]) => '<div>' + meter(label, value) + '</div>').join("") + '</div><div class="device-meta">' +
+      (hasAgents ? '<span>主代理 ' + machine.codex_active_main + ' · 子代理 ' + machine.codex_active_subagents + '</span>' : '') +
+      (typeof machine.in_use === "boolean" ? '<span title="近 5 分钟的键鼠活动">' +
+        (machine.in_use ? "键鼠活跃" : "键鼠空闲") + '</span>' : '') +
+      (machine.state === "reporting" && machine.relay_online === false ? '<span>Relay 离线</span>' : '') +
       (owner && ["setup", "relay_busy"].includes(machine.state) ? '<p class="hint">看板隔离执行环境待接入</p>' : '') +
-      '<div class="device-load">' + meter("CPU", machine.cpu) + meter("内存", machine.memory) +
-      meter("磁盘", machine.disk) + '</div>' +
-      '<p class="hint">' + (machine.sampled ? "采样 " + date(machine.sampled) : "等待负载上报") + '</p>' +
+      '<span>' + (machine.sampled ? "采样 " + date(machine.sampled) : "等待负载上报") + '</span></div>' +
       (owner ? '<div class="assigned">' + (assigned.length ? assigned.map(task =>
         '<a href="' + base + 'manage/' + task.id + '">' + escapeText(task.title) + '</a>').join("") :
         '<span class="hint">暂无显式绑定</span>') + '</div><button class="button" type="button" data-telemetry="' +
         machine.id + '">复制上报令牌</button>' : '') + '</article>';
   }).join("") : '<p class="muted">暂无已录入设备。</p>';
-  if (owner) document.querySelector("#node-names").innerHTML = data.candidates.map(name =>
-    '<option value="' + escapeText(name) + '"></option>').join("");
-  document.querySelector("#dashboard-status").textContent = "";
+  if (focusedId) {
+    Array.from(area.querySelectorAll("button[data-telemetry]")).find(button => button.dataset.telemetry === focusedId)
+      ?.focus({preventScroll: true});
+  }
+}
+
+function dashboardStatus(text, state, detail = "") {
+  const status = document.querySelector("#dashboard-status");
+  if (status.textContent !== text) status.textContent = text;
+  status.dataset.state = state;
+  status.title = detail;
 }
 
 async function showDashboard(owner) {
-  main.innerHTML = '<section class="dashboard"><div class="dash-hero"><div><h1>' +
-    (owner ? "调度看板" : "任务看板") + '</h1><p>' + (owner ? "录入设备、查看任务绑定和运行状态。" :
-    "查看任务进展、活跃 Agent 和当前设备负载。") + '</p></div><div class="buttons">' +
-    '<a class="button" href="#usage">Codex 用量</a><a class="button" href="#devices">设备负载</a>' + (owner ?
-    '<a class="button primary" href="#machine-entry">录入设备</a>' : '') + '</div></div>' +
-    '<div id="metrics" class="metrics"></div><p id="dashboard-status" class="hint" role="status">正在同步看板…</p>' +
+  main.classList.add("dashboard-page");
+  main.innerHTML = '<div class="dashboard"><header class="dash-hero"><div class="dash-heading"><h1>' +
+    (owner ? "调度看板" : "任务看板") + '</h1><p id="dashboard-status" class="sync-status">' +
+    '正在同步…</p></div><div id="metrics" class="overview-metrics"></div></header>' +
+    '<nav class="dash-links" aria-label="看板区块"><a href="#task-board">任务进度</a><a href="#usage">Codex 用量</a>' +
+    '<a href="#devices">算力设备</a>' + (owner ? '<a href="#machine-entry">录入设备</a>' : '') + '</nav>' +
+    '<div class="dash-layout"><section class="dash-section" id="task-board" aria-labelledby="tasks-heading">' +
+    '<div class="section-title"><h2 id="tasks-heading">任务进度</h2></div><div id="columns" class="columns"></div></section>' +
     '<section class="dash-section usage-panel" id="usage" aria-labelledby="usage-heading">' +
-    '<div class="section-title usage-title"><h2 id="usage-heading">Codex 实时用量</h2>' +
-    '<span id="usage-status" class="usage-status">等待上报</span></div><p id="usage-context" class="hint"></p>' +
-    '<div id="usage-values" class="metrics usage-metrics"></div></section>' +
-    '<section class="dash-section"><div class="section-title"><h2>任务进度</h2></div><div id="columns" class="columns"></div></section>' +
-    '<section class="dash-section" id="devices"><div class="section-title"><h2>算力设备</h2></div>' +
-    '<div id="machines" class="devices"></div></section>' + (owner ?
+    '<div class="section-title"><h2 id="usage-heading">Codex 用量</h2><span id="usage-status" class="sync-status">等待上报</span></div>' +
+    '<div id="usage-values" class="usage-metrics"></div><p id="usage-context" class="hint"></p></section>' +
+    '<section class="dash-section" id="devices" aria-labelledby="devices-heading">' +
+    '<div class="section-title"><h2 id="devices-heading">算力设备</h2></div>' +
+    '<div id="machines" class="devices"></div></section></div>' + (owner ?
       '<section class="card" id="machine-entry"><h2>录入设备</h2><form id="machine-form" class="machine-form">' +
       '<label>公开显示名称<input name="label" maxlength="80" required placeholder="例如 LA 构建节点"></label>' +
       '<label>Relay 节点名<input name="worker_name" list="node-names" maxlength="64" required placeholder="例如 build-linux">' +
       '<datalist id="node-names"></datalist></label><label>用途<select name="mode">' +
       '<option value="relay">执行作业</option><option value="reporter">上报状态</option></select></label>' +
       '<div><button type="submit" class="button primary">录入设备</button></div>' +
-      '<p class="fail" role="alert" hidden></p></form></section>' : '') + '</section>';
-  let last = "";
+      '<p class="fail" role="alert" hidden></p></form></section>' : '') + '</div>';
+  const signatures = new Map();
+  function changed(key, value) {
+    const next = JSON.stringify(value);
+    if (signatures.get(key) === next) return false;
+    signatures.set(key, next);
+    return true;
+  }
+  let refreshing = false;
+  let nextUpdateAt = 0;
+  let refreshTimer;
+  let lastError = "";
+  function updateCountdown() {
+    if (refreshing) return;
+    const seconds = Math.max(0, Math.ceil((nextUpdateAt - Date.now()) / 1000));
+    const label = lastError ? "更新失败 · " + seconds + " 秒后重试" : "下次更新 " + seconds + " 秒";
+    dashboardStatus(label, lastError ? "waiting" : "live", lastError);
+  }
   async function refresh() {
+    if (refreshing) return;
+    clearTimeout(refreshTimer);
+    refreshing = true;
+    dashboardStatus("正在更新…", "loading");
     try {
       const data = await json(owner ? "scheduler" : "dashboard");
-      const signature = JSON.stringify(data);
-      if (signature !== last) {
-        renderDashboard(data, owner);
-        last = signature;
+      if (changed("overview", [data.tasks.map(task => task.state),
+        data.machines.map(machine => [machine.state, machine.job_active]), data.working_agents,
+        data.codex_active_agents, data.codex_active_main, data.codex_active_subagents])) renderOverview(data);
+      if (changed("usage", data.codex_usage ?? null)) renderUsage(data.codex_usage);
+      const labels = owner ? data.machines.map(machine => [machine.id, machine.label]) : [];
+      if (changed("tasks", [data.tasks, labels])) renderTaskLanes(data.tasks, data.machines, owner);
+      const assigned = owner ? data.tasks.map(task => [task.id, task.machine_id, task.title]) : [];
+      if (changed("machines", [data.machines, assigned])) renderMachineCards(data.machines, data.tasks, owner);
+      if (owner && changed("candidates", data.candidates)) {
+        document.querySelector("#node-names").innerHTML = data.candidates.map(name =>
+          '<option value="' + escapeText(name) + '"></option>').join("");
       }
-      document.querySelector("#dashboard-status").textContent = "";
+      lastError = "";
     } catch (error) {
-      document.querySelector("#dashboard-status").textContent = error.message;
+      lastError = error.message;
+    } finally {
+      refreshing = false;
+      nextUpdateAt = Date.now() + refreshInterval;
+      updateCountdown();
+      refreshTimer = setTimeout(refresh, refreshInterval);
     }
   }
   if (owner) {
@@ -335,7 +407,9 @@ async function showDashboard(owner) {
     });
   }
   await refresh();
-  setInterval(refresh, 2500);
+  const anchor = ["#task-board", "#usage", "#devices", "#machine-entry"].includes(location.hash);
+  if (anchor) document.getElementById(location.hash.slice(1))?.scrollIntoView();
+  setInterval(updateCountdown, 250);
 }
 
 function files(items) {
@@ -362,7 +436,7 @@ async function download(button) {
 
 function drawProgress(task) {
   current = task;
-  document.title = task.title + " · 交给你了";
+  document.title = task.title + " · " + siteTitle;
   document.querySelector("h1").textContent = task.title;
   document.querySelector("#task-meta").innerHTML = badge(task.state) +
     ' <span class="time">' + date(task.updated) + "</span>" +
@@ -517,8 +591,10 @@ async function showTask(task) {
 }
 
 function navigation(session) {
-  nav.innerHTML = '<a class="button" href="/tasks/">公开看板</a><a class="button primary" href="/tasks/new">提交任务</a>' +
-    '<a class="button" href="/tasks/manage">管理</a>' +
+  const currentPage = match => match ? ' aria-current="page"' : "";
+  nav.innerHTML = '<a class="button" href="/tasks/"' + currentPage(!page && !incoming) + '>公开看板</a>' +
+    '<a class="button primary" href="/tasks/new"' + currentPage(page === "new") + '>提交任务</a>' +
+    '<a class="button" href="/tasks/manage"' + currentPage(page === "manage") + '>管理</a>' +
     (session?.role === "owner" && manage ? '<button id="invite" type="button" class="button">复制邀请链接</button>' : "");
   document.querySelector("#invite")?.addEventListener("click", () => copy(session.invite_url));
 }
@@ -532,7 +608,7 @@ async function showPublic(task) {
   document.querySelector("#share").addEventListener("click", () => copy(current.share_url));
   drawProgress(task);
   while (true) {
-    await sleep(2500);
+    await sleep(refreshInterval);
     try {
       const updated = await json("progress/" + taskId);
       if (JSON.stringify(updated) !== JSON.stringify(current)) drawProgress(updated);
