@@ -66,6 +66,16 @@ def root_session(thread, parents):
     return session_fingerprint(thread)
 
 
+def comparable_path(path):
+    value = path.as_posix()
+    if os.name == "nt":
+        if re.match(r"^//\?/[A-Za-z]:/", value):
+            return Path(value[4:])
+        if value.lower().startswith("//?/unc/"):
+            return Path("//" + value[8:])
+    return path
+
+
 def model_name(value):
     return value if isinstance(value, str) and MODEL.fullmatch(value) else "unknown"
 
@@ -195,7 +205,7 @@ class UsageMeter:
         self.ledger = Path(ledger)
         self.since = since
         self.scan_since = since
-        self.roots = [(self.home / name).resolve() for name in ("sessions", "archived_sessions")]
+        self.roots = [comparable_path((self.home / name).resolve()) for name in ("sessions", "archived_sessions")]
         self.initialized = False
 
     def rollouts(self):
@@ -223,7 +233,7 @@ class UsageMeter:
 
     def confined_path(self, filename):
         path = Path(filename).resolve()
-        if path.suffix == ".jsonl" and any(root in path.parents for root in self.roots):
+        if path.suffix == ".jsonl" and any(root in comparable_path(path).parents for root in self.roots):
             return path
         return None
 

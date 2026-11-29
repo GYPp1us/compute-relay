@@ -525,6 +525,18 @@ class CodexUsageTest(unittest.TestCase):
         restarted.acknowledge_task_receipts(pending)
         self.assertEqual(restarted.pending_task_receipts(), [])
 
+    @unittest.skipUnless(os.name == "nt", "Windows extended paths")
+    def test_reads_extended_windows_rollout_paths_in_codex_home(self):
+        thread = "12340000-0000-0000-0000-000000000001"
+        path = self.rollout("extended", [self.receipt(2, "extended-1", 75, 20, 75, thread=thread)])
+        prefix = "\\\\?\\"
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("UPDATE threads SET rollout_path=?", (prefix + str(path),))
+        meter = UsageMeter(self.home, self.ledger, self.since)
+        self.assertIsNone(meter.confined_path(prefix + str(self.home / "unrelated.jsonl")))
+        self.assertEqual(meter.refresh(now=self.since+2)["tokens"], 75)
+        self.assertEqual(meter.pending_task_receipts()[0][1], session_fingerprint(thread))
+
 
 class ZipTest(unittest.TestCase):
     def test_zip_cannot_escape_the_workspace(self):
