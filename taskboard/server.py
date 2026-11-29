@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from collections import Counter
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,7 +19,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
-from .codex_usage import MODEL, RECEIPT_BATCH
+from .codex_usage import MODEL, MODEL_SAMPLE_LIMIT, RECEIPT_BATCH
 
 
 WEB = Path(__file__).with_name("web")
@@ -187,7 +188,22 @@ def codex_usage_info(value):
             or (model is not None and (not isinstance(model, str) or not MODEL.fullmatch(model)))
             or (tps is not None and (type(tps) not in (int, float) or not 0 <= tps <= 2**53 - 1))):
         raise Problem(400, "无效的 Codex 用量统计")
-    return {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps}
+    models = value.get("models", [])
+    if not isinstance(models, list) or len(models) > MODEL_SAMPLE_LIMIT:
+        raise Problem(400, "无效的 Codex 模型用量分布")
+    names = set()
+    counts = []
+    for item in models:
+        name = item.get("model") if isinstance(item, dict) else None
+        count = item.get("calls") if isinstance(item, dict) else None
+        if (not isinstance(name, str) or not MODEL.fullmatch(name) or name == "unknown" or name in names
+                or type(count) is not int or not 0 < count <= calls):
+            raise Problem(400, "无效的 Codex 模型用量分布")
+        names.add(name)
+        counts.append({"model": name, "calls": count})
+    if sum(item["calls"] for item in counts) > calls:
+        raise Problem(400, "模型调用次数超过总量")
+    return {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps, "models": counts}
 
 
 def codex_task_receipts(value):
@@ -656,10 +672,18 @@ class Board:
             usage_row = usage_rows[0]
             totals = [json.loads(row["codex_usage"]) for row in usage_rows]
             sampled = usage_row["codex_usage_sampled"]
-            result["codex_usage"] = {**totals[0], "label": usage_row["label"], "reporters": len(totals),
+            calls = sum(usage["calls"] for usage in totals)
+            model_counts = Counter()
+            for report in totals:
+                for entry in report.get("models", []):
+                    model_counts[entry["model"]] += entry["calls"]
+            top_models = [{"model": model, "percent": round(100 * count / calls, 3)}
+                          for model, count in sorted(model_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:3]]
+            result["codex_usage"] = {**{key: value for key, value in totals[0].items() if key != "models"},
+                                     "label": usage_row["label"], "reporters": len(totals), "top_models": top_models,
                                      "since": min(usage["since"] for usage in totals),
                                      "tokens": sum(usage["tokens"] for usage in totals),
-                                     "calls": sum(usage["calls"] for usage in totals),
+                                     "calls": calls,
                                      "sampled": sampled, "live": now - sampled < CODEX_REPORT_WINDOW}
         if owner:
             workers = self.workers or []
@@ -725,6 +749,9 @@ class Board:
                     if usage["since"] < previous["since"] or (usage["since"] == previous["since"] and
                             any(usage[key] < previous[key] for key in ("tokens", "calls"))):
                         usage = None
+                    elif (not usage["models"] and usage["since"] == previous["since"]
+                          and usage["calls"] == previous["calls"]):
+                        usage["models"] = previous.get("models", [])
             updated = db.execute("""UPDATE machines SET cpu=?,memory=?,disk=?,sampled=?,in_use=?,
                                       hardware=COALESCE(?,hardware),codex_active_main=?,codex_active_subagents=?,
                                       codex_usage=COALESCE(?,codex_usage),codex_usage_sampled=COALESCE(?,codex_usage_sampled)

@@ -396,14 +396,23 @@ class TaskBoardTest(unittest.TestCase):
             machine = self.request("machines", self.owner, {"label": name, "worker_name": name}, status=201)["id"]
             token = self.request("machines/" + machine + "/telemetry", self.owner)["token"]
             reports.append(("telemetry/" + name, token))
-        sample = {"since": 1700000000, "tokens": 120, "calls": 2, "top_model": None, "tps": None}
+        sample = {"since": 1700000000, "tokens": 120, "calls": 2, "top_model": None, "tps": None,
+                  "models": [{"model": "model-a", "calls": 1}, {"model": "model-b", "calls": 1}]}
         self.request(*reports[0], {"codex_usage": sample})
-        self.request(*reports[1], {"codex_usage": {**sample, "tokens": 150, "calls": 5}})
-        self.request(*reports[0], {"codex_usage": {**sample, "tokens": 30, "calls": 1}})
+        self.request(*reports[1], {"codex_usage": {**sample, "tokens": 150, "calls": 5,
+                     "models": [{"model": "model-a", "calls": 2}, {"model": "model-b", "calls": 1},
+                                {"model": "model-c", "calls": 1}, {"model": "model-d", "calls": 1}]}})
+        self.request(*reports[0], {"codex_usage": {**sample, "models": sample["models"] * 2}}, status=400)
+        self.request(*reports[0], {"codex_usage": {**sample, "calls": 1}}, status=400)
+        self.request(*reports[0], {"codex_usage": {**sample, "tokens": 30, "calls": 1, "models": []}})
         self.request(*reports[1], {"cpu": 10})
         total = self.request("dashboard")["codex_usage"]
         self.assertEqual((total["tokens"], total["calls"], total["reporters"]), (270, 7, 2))
-        self.request(*reports[0], {"codex_usage": {**sample, "since": 1700000100, "tokens": 0, "calls": 0}})
+        self.assertEqual(total["top_models"], [{"model": "model-a", "percent": 42.857},
+                                               {"model": "model-b", "percent": 28.571},
+                                               {"model": "model-c", "percent": 14.286}])
+        self.assertNotIn("models", total)
+        self.request(*reports[0], {"codex_usage": {**sample, "since": 1700000100, "tokens": 0, "calls": 0, "models": []}})
         self.request(*reports[0], {"codex_usage": sample})
         total = self.request("dashboard")["codex_usage"]
         self.assertEqual((total["tokens"], total["calls"], total["since"]), (150, 5, 1700000000))
@@ -483,6 +492,7 @@ class CodexUsageTest(unittest.TestCase):
         meter = UsageMeter(self.home, self.ledger, self.since)
         self.assertEqual(meter.refresh(now=self.since + 115), {
             "since": self.since, "tokens": 830, "calls": 6, "top_model": "gpt-example", "tps": 4.75,
+            "models": [{"model": "gpt-example", "calls": 5}, {"model": "other-model", "calls": 1}],
         })
 
     def test_checkpoint_duplicate_receipts_and_missing_tool_output(self):
@@ -504,6 +514,7 @@ class CodexUsageTest(unittest.TestCase):
         restarted = UsageMeter(self.home, self.ledger, self.since)
         self.assertEqual(restarted.refresh(now=self.since + 22), {
             "since": self.since, "tokens": 90, "calls": 3, "top_model": "gpt-example", "tps": 3.0,
+            "models": [{"model": "gpt-example", "calls": 3}],
         })
 
     def test_task_receipt_outbox_includes_descendants_and_survives_restart(self):

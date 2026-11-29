@@ -17,6 +17,7 @@ else:
 
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}")
 RECEIPT_BATCH = 100
+MODEL_SAMPLE_LIMIT = 256
 CALLS = {"function_call", "custom_tool_call", "local_shell_call", "mcp_tool_call"}
 OUTPUTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output", "mcp_tool_call_output"}
 DISCONTINUITIES = {"task_started", "task_complete", "turn_aborted", "stream_error", "error", "user_message",
@@ -295,11 +296,13 @@ class UsageMeter:
                           COALESCE(SUM(output_sample),0),COALESCE(SUM(seconds),0)
                    FROM model_totals WHERE since=?""",
                 (self.since,)).fetchone()
-            top = db.execute("""SELECT model FROM model_totals WHERE since=? AND model<>'unknown'
-                              ORDER BY calls DESC,tokens DESC,model LIMIT 1""", (self.since,)).fetchone()
+            models = db.execute("""SELECT model,calls FROM model_totals WHERE since=? AND model<>'unknown'
+                                 ORDER BY calls DESC,tokens DESC,model LIMIT ?""",
+                                (self.since, MODEL_SAMPLE_LIMIT)).fetchall()
         self.scan_since = max(self.since, int(now) - 60)
         return {"since": self.since, "tokens": tokens, "calls": calls,
-                "top_model": top[0] if top else None, "tps": round(output / seconds, 2) if seconds else None}
+                "top_model": models[0][0] if models else None, "tps": round(output / seconds, 2) if seconds else None,
+                "models": [{"model": model, "calls": count} for model, count in models]}
 
     def pending_task_receipts(self):
         with closing(sqlite3.connect(self.ledger, timeout=2)) as db:

@@ -222,15 +222,22 @@ function renderUsage(usage) {
   document.querySelector("#usage-context").innerHTML = usage ?
     '<span>' + (usage.reporters > 1 ? '合计 ' + usage.reporters + ' 台设备' : escapeText(usage.label)) +
     ' · ' + time(usage.since) + ' 起累计</span>' +
-    (usage.reporters > 1 ? '<span>模型和 TPS · ' + escapeText(usage.label) + '</span>' : '') +
+    (usage.reporters > 1 ? '<span>TPS · ' + escapeText(usage.label) + '</span>' : '') +
     '<span>更新于 ' + time(usage.sampled) + '（北京时间）</span>' : "";
-  document.querySelector("#usage-values").innerHTML = [
-    ["总 Token", number(usage?.tokens), "累计输入与输出"],
-    ["总调用", number(usage?.calls), "累计有用量回执的响应"],
-    ["最常用模型", usage?.top_model || "—", "按调用次数", " usage-model"],
-    ["累计平均 TPS", number(usage?.tps), "可信区间输出 Token / 秒"],
-  ].map(([label, value, hint, style = ""]) => '<div class="metric' + style + '"><span>' + label +
-    '</span><strong>' + escapeText(value) + '</strong><small>' + hint + '</small></div>').join("");
+  const models = (usage?.top_models || []).map(({model, percent}) => {
+    const label = percent < 0.1 ? "&lt;0.1%" : percent.toFixed(1) + "%";
+    return '<li><div><span title="' + escapeText(model) + '">' + escapeText(model) + '</span><strong>' +
+      label + '</strong></div><meter min="0" max="100" value="' + percent + '" aria-label="' +
+      escapeText(model) + ' 调用占比"></meter></li>';
+  }).join("");
+  document.querySelector("#usage-values").innerHTML =
+    '<dl class="metric usage-totals"><div><dt>总 Token</dt><dd>' + number(usage?.tokens) +
+    '</dd></div><div><dt>总调用</dt><dd>' + number(usage?.calls) + '</dd></div></dl>' +
+    '<div class="metric usage-tps"><span>累计平均 TPS</span><strong>' + number(usage?.tps) +
+    '</strong><small>可信区间输出 Token / 秒</small></div>' +
+    '<section class="usage-models" aria-labelledby="usage-models-heading"><header><h3 id="usage-models-heading">模型调用占比</h3>' +
+    '<span>前 3 名</span></header>' +
+    (models ? '<ol>' + models + '</ol>' : '<p class="hint">等待模型分布上报</p>') + '</section>';
 }
 
 function renderOverview(data) {

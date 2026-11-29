@@ -137,11 +137,28 @@ details form { margin-top: 13px; }
 .section-title h2 { margin: 0; font-size: 1.25rem; letter-spacing: -.021em; }
 #task-board > .section-title, #devices > .section-title { min-height: 30px; }
 .usage-panel { padding: 16px; border: 1px solid #d5e3da; border-radius: 13px; background: #fff; }
-.usage-metrics { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1px; border: 1px solid #e1eae5; border-radius: 9px; overflow: hidden; background: #e1eae5; }
-.usage-metrics .metric { min-height: 77px; background: #f4f8f6; padding: 8px 12px; }
+.usage-metrics { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+.usage-metrics .metric, .usage-models { min-width: 0; background: #f4f8f6; border: 1px solid #e1eae5; border-radius: 9px; padding: 9px 11px; }
+.usage-metrics .metric { min-height: 80px; }
 .usage-metrics .metric > span, .usage-metrics .metric small, #usage-context { color: var(--muted); }
 .usage-metrics .metric strong { color: #204e42; font-size: clamp(1.44rem,2.2vw,1.85rem); }
-.usage-metrics .usage-model strong { font-size: 1.13rem; line-height: 1.3; }
+.usage-totals { margin: 0; }
+.usage-totals div { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; column-gap: 4px; }
+.usage-totals dt { color: var(--muted); font-size: .78rem; font-weight: 650; }
+.usage-totals dd { margin: 0; color: #204e42; font-size: 1.1rem; font-variant-numeric: tabular-nums; font-weight: 750; }
+.usage-models { grid-column: 1/-1; }
+.usage-models header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.usage-models h3 { margin: 0; font-size: .83rem; }
+.usage-models header > span { color: var(--muted); font-size: .72rem; }
+.usage-models ol { display: grid; gap: 7px; list-style: none; margin: 8px 0 0; padding: 0; }
+.usage-models p { margin: 5px 0 0; font-size: .75rem; }
+.usage-models li > div { display: flex; justify-content: space-between; gap: 8px; color: var(--ink); font-size: .75rem; }
+.usage-models li span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.usage-models li strong { color: #245943; font-variant-numeric: tabular-nums; }
+.usage-models meter { appearance: none; display: block; width: 100%; height: 5px; border: 0; border-radius: 4px; overflow: hidden; margin-top: 3px; background: #dde9e1; }
+.usage-models meter::-webkit-meter-bar { background: #dde9e1; border: 0; }
+.usage-models meter::-webkit-meter-optimum-value { background: #32846b; }
+.usage-models meter::-moz-meter-bar { background: #32846b; }
 #usage-context { display: flex; flex-wrap: wrap; gap: 2px 8px; margin: 0; font-size: .74rem; }
 #usage-context:empty { display: none; }
 .task-board-actions .button { min-height: 35px; padding: 6px 10px; font-size: .82rem; }
