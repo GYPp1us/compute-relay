@@ -37,6 +37,7 @@ const usageClock = new Intl.DateTimeFormat("zh-CN", {
   second: "2-digit", hour12: false,
 });
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 2 });
+const exact = new Intl.NumberFormat("zh-CN");
 const escapeText = (value = "") => String(value).replace(/[&<>"']/g, char =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const date = (seconds) => clock.format(new Date(seconds * 1000));
@@ -219,11 +220,13 @@ function renderUsage(usage) {
   status.hidden = Boolean(usage?.live);
   status.textContent = usage ? "上报暂缓" : "等待上报";
   document.querySelector("#usage-context").innerHTML = usage ?
-    '<span>' + escapeText(usage.label) + ' · ' + time(usage.since) + ' 起累计</span>' +
+    '<span>' + (usage.reporters > 1 ? '合计 ' + usage.reporters + ' 台设备' : escapeText(usage.label)) +
+    ' · ' + time(usage.since) + ' 起累计</span>' +
+    (usage.reporters > 1 ? '<span>模型和 TPS · ' + escapeText(usage.label) + '</span>' : '') +
     '<span>更新于 ' + time(usage.sampled) + '（北京时间）</span>' : "";
   document.querySelector("#usage-values").innerHTML = [
     ["总 Token", number(usage?.tokens), "累计输入与输出"],
-    ["模型调用", number(usage?.calls), "有用量回执的响应"],
+    ["总调用", number(usage?.calls), "累计有用量回执的响应"],
     ["最常用模型", usage?.top_model || "—", "按调用次数", " usage-model"],
     ["累计平均 TPS", number(usage?.tps), "可信区间输出 Token / 秒"],
   ].map(([label, value, hint, style = ""]) => '<div class="metric' + style + '"><span>' + label +
@@ -253,6 +256,14 @@ function taskHref(task, owner) {
 function taskStep(task) {
   if (!task.step) return "";
   return (task.step.state === "active" ? "当前步骤 · " : "下一步 · ") + task.step.label;
+}
+
+function usageLine(usage, format = compact) {
+  return format.format(usage.tokens) + " Token · " + format.format(usage.calls) + " 次调用";
+}
+
+function taskUsageLine(usage) {
+  return usageLine(usage) + " · " + usage.sessions + " 个会话";
 }
 
 function setupTaskLanes(owner) {
@@ -359,6 +370,7 @@ function setupTaskLanes(owner) {
           '</h4>' + (detail ? '<span class="rail-detail" title="' + escapeText(detail) + '">' +
           escapeText(detail) + '</span>' : "") +
           (machine ? '<span class="rail-detail" title="' + escapeText(machine) + '">' + escapeText(machine) + '</span>' : "") +
+          (task.codex_usage ? '<span class="task-usage-line">' + taskUsageLine(task.codex_usage) + '</span>' : "") +
           '<div class="rail-progress">' + (task.steps_total ?
             '<small>' + task.steps_done + '/' + task.steps_total + ' 步</small>' : "") +
           '<div class="meter">' + meter("估算进度", task.estimate) + '</div></div></a>';
@@ -543,6 +555,15 @@ function drawProgress(task) {
     '<ol class="step-list">' + task.steps.map(step => '<li class="step-' + escapeText(step.state) +
       '"><span>' + escapeText(step.label) + '</span><small>' + stepStates[step.state] + '</small></li>').join("") +
       '</ol>' : '<p class="muted">等待步骤更新。</p>';
+  const usage = document.querySelector("#task-usage");
+  usage.hidden = !task.codex_usage;
+  if (task.codex_usage) {
+    const open = usage.querySelector("details")?.open;
+    usage.innerHTML = '<h2>Codex 用量</h2><p class="task-usage-line">' + taskUsageLine(task.codex_usage) +
+      '</p><details' + (open ? ' open' : '') + '><summary>按领取会话查看</summary><ol class="task-usage-sessions">' +
+      task.codex_usage.by_session.map((row, index) => '<li><span>会话 ' + (index + 1) +
+        '</span><strong>' + usageLine(row, exact) + '</strong></li>').join("") + '</ol></details>';
+  }
   document.querySelector("#history").innerHTML = task.updates.length ? task.updates.map(event =>
     '<article class="event"><div class="event-head">' + badge(event.state) +
     '<span class="time">' + date(event.created) + "</span></div>" + markdown(event.body) + "</article>"
@@ -693,6 +714,7 @@ async function showTask(task) {
     '<button id="edit-task" type="button" class="button primary" aria-controls="task-edit" aria-expanded="false">编辑任务</button>' +
     '</div></div>' + taskEditForm() + '<div class="grid"><div class="stack">' +
     '<section class="card" id="source"></section>' + planForm() +
+    '<section class="card" id="task-usage" hidden></section>' +
     '<section class="card"><h2>进度记录</h2><div id="history"></div></section>' +
     '</div><aside class="stack">' + detailForm() +
     '<section class="card"><h2>算力运行</h2><p id="assigned-machine" class="hint"></p><div id="runs"></div>' + computeForm() + "</section></aside>" +
@@ -808,6 +830,7 @@ async function showAllTasks(owner) {
         group.map(task => '<a class="task-row all-task-row" href="' + taskHref(task, owner) + '">' +
           '<div><strong class="task-title">' + escapeText(task.title) + '</strong>' +
           (task.step ? '<span class="task-row-step">' + escapeText(taskStep(task)) + '</span>' : "") +
+          (task.codex_usage ? '<span class="task-usage-line">' + taskUsageLine(task.codex_usage) + '</span>' : "") +
           (task.note ? '<span class="task-note">' + escapeText(task.note) + '</span>' : "") + '</div>' +
           '<div class="task-row-progress"><div class="meter">' + meter("估算进度", task.estimate) + '</div>' +
           (task.steps_total ? '<small class="hint">已完成 ' + task.steps_done + '/' + task.steps_total + ' 步</small>' : "") +
@@ -846,6 +869,7 @@ async function showPublic(task) {
     '<div class="buttons"><button id="share" class="button" type="button">复制进度链接</button>' +
     '<a class="button" href="/tasks/manage/' + taskId + '">管理此任务</a></div></div>' +
     '<div class="stack"><section class="card"><h2>公开步骤</h2><div id="steps"></div></section>' +
+    '<section class="card" id="task-usage" hidden></section>' +
     '<section class="card"><h2>进度记录</h2><div id="history"></div></section></div></section>';
   document.querySelector("#share").addEventListener("click", () => copy(current.share_url));
   drawProgress(task);

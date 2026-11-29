@@ -10,6 +10,11 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
+if __package__:
+    from .codex_usage import session_fingerprint
+else:
+    from codex_usage import session_fingerprint
+
 
 DEFAULT_URL = "https://folio-protocol.arcol.site/tasks"
 DEFAULT_ACCESS = Path(__file__).resolve().parents[2] / "compute-relay-access.html"
@@ -150,7 +155,11 @@ def schedule(args):
         if len(ids) != 1:
             raise ValueError("Provide a unique device name or ID from schedule")
         machine_id = ids[0]
-    return json_post(base, token, task + "/machine", {"machine_id": machine_id})
+    binding = {"machine_id": machine_id}
+    session = session_fingerprint(os.environ.get("CODEX_THREAD_ID"))
+    if session:
+        binding["codex_session"] = session
+    return json_post(base, token, task + "/machine", binding)
 
 
 def main():

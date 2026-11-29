@@ -9,8 +9,14 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+if __package__:
+    from .codex_activity import THREAD_ID
+else:
+    from codex_activity import THREAD_ID
+
 
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}")
+RECEIPT_BATCH = 100
 CALLS = {"function_call", "custom_tool_call", "local_shell_call", "mcp_tool_call"}
 OUTPUTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output", "mcp_tool_call_output"}
 DISCONTINUITIES = {"task_started", "task_complete", "turn_aborted", "stream_error", "error", "user_message",
@@ -32,12 +38,32 @@ CREATE TABLE IF NOT EXISTS model_totals (
     output_sample INTEGER NOT NULL, seconds REAL NOT NULL,
     PRIMARY KEY(since, model)
 );
+CREATE TABLE IF NOT EXISTS task_receipt_outbox (
+    fingerprint TEXT PRIMARY KEY, session TEXT NOT NULL, appeared REAL NOT NULL, tokens INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS task_receipt_outbox_by_time ON task_receipt_outbox(appeared);
 CREATE TRIGGER IF NOT EXISTS sum_receipts AFTER INSERT ON receipts BEGIN
     INSERT INTO model_totals VALUES (new.since,new.model,1,new.tokens,new.output_sample,new.seconds)
     ON CONFLICT(since,model) DO UPDATE SET calls=calls+1, tokens=tokens+new.tokens,
         output_sample=output_sample+new.output_sample, seconds=seconds+new.seconds;
 END;
 """
+
+
+def session_fingerprint(thread):
+    if isinstance(thread, str) and THREAD_ID.fullmatch(thread):
+        return hashlib.sha256(thread.lower().encode("ascii")).hexdigest()
+    return None
+
+
+def root_session(thread, parents):
+    visited = set()
+    while isinstance(thread, str) and thread in parents:
+        if thread in visited:
+            return None
+        visited.add(thread)
+        thread = parents[thread]
+    return session_fingerprint(thread)
 
 
 def model_name(value):
@@ -187,10 +213,13 @@ class UsageMeter:
                 )"""
             else:
                 active = ""
-            return db.execute(f"""
+            rows = db.execute(f"""
                 SELECT rollout_path, model FROM threads
                 WHERE rollout_path IS NOT NULL AND rollout_path<>'' AND (updated_at>=? {active})
             """, (self.scan_since,)).fetchall()
+            edges = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_spawn_edges'").fetchone()
+            parents = dict(db.execute("SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges")) if edges else {}
+            return rows, parents
 
     def confined_path(self, filename):
         path = Path(filename).resolve()
@@ -198,7 +227,7 @@ class UsageMeter:
             return path
         return None
 
-    def read_stream(self, db, path, stream, recorded_model):
+    def read_stream(self, db, path, stream, recorded_model, parents):
         stat = os.fstat(stream.fileno())
         identity = f"{stat.st_dev}:{stat.st_ino}"
         checkpoint = db.execute(
@@ -223,7 +252,13 @@ class UsageMeter:
                 continue
             receipt = rollout.observe(record, self.since) if isinstance(record, dict) else None
             if receipt:
-                db.execute("INSERT OR IGNORE INTO receipts VALUES (?,?,?,?,?,?,?)", receipt)
+                inserted = db.execute("INSERT OR IGNORE INTO receipts VALUES (?,?,?,?,?,?,?)", receipt)
+                if inserted.rowcount:
+                    session = root_session(record["payload"].get("thread_id"), parents)
+                    if session:
+                        _, fingerprint, appeared, _, tokens, _, _ = receipt
+                        db.execute("INSERT OR IGNORE INTO task_receipt_outbox VALUES (?,?,?,?)",
+                                   (fingerprint, session, appeared, tokens))
         updated = (identity, offset, rollout.state())
         if updated != checkpoint:
             db.execute("""INSERT OR REPLACE INTO cursors
@@ -232,7 +267,7 @@ class UsageMeter:
 
     def refresh(self, now=None):
         now = time.time() if now is None else now
-        rows = self.rollouts()
+        rows, parents = self.rollouts()
         with closing(sqlite3.connect(self.ledger, timeout=2)) as db, db:
             if not self.initialized:
                 db.executescript(SCHEMA)
@@ -242,7 +277,7 @@ class UsageMeter:
                     path = self.confined_path(filename)
                     if path:
                         with path.open("rb") as stream:
-                            self.read_stream(db, path, stream, model)
+                            self.read_stream(db, path, stream, model, parents)
                 except FileNotFoundError:
                     continue
             calls, tokens, output, seconds = db.execute(
@@ -255,3 +290,12 @@ class UsageMeter:
         self.scan_since = max(self.since, int(now) - 60)
         return {"since": self.since, "tokens": tokens, "calls": calls,
                 "top_model": top[0] if top else None, "tps": round(output / seconds, 2) if seconds else None}
+
+    def pending_task_receipts(self):
+        with closing(sqlite3.connect(self.ledger, timeout=2)) as db:
+            return db.execute("SELECT fingerprint,session,appeared,tokens FROM task_receipt_outbox "
+                              "ORDER BY appeared LIMIT ?", (RECEIPT_BATCH,)).fetchall()
+
+    def acknowledge_task_receipts(self, receipts):
+        with closing(sqlite3.connect(self.ledger, timeout=2)) as db, db:
+            db.executemany("DELETE FROM task_receipt_outbox WHERE fingerprint=?", ((row[0],) for row in receipts))

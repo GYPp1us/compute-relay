@@ -16,9 +16,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
-from taskboard.client import register
+from taskboard.client import register, schedule
 from taskboard.codex_activity import active_agents
-from taskboard.codex_usage import UsageMeter
+from taskboard.codex_usage import UsageMeter, session_fingerprint
 from taskboard.server import Board, Handler
 from taskboard.worker import expand_zip
 
@@ -347,6 +347,67 @@ class TaskBoardTest(unittest.TestCase):
         self.assertEqual(stale["sampled"], 1)
         self.assertEqual(stale["tps"], 4.75)
 
+    def test_codex_task_usage_matches_claim_time_and_deduplicates_retries(self):
+        agent = self.board.token("agent")
+        device = self.request("scheduler", agent)["machines"][0]
+        token = self.request("machines/" + device["id"] + "/telemetry", self.owner)["token"]
+        route = "telemetry/" + device["worker_name"]
+        task_a, task_b = [self.request("tasks", agent, {"title": title, "body": title}, status=201)["id"]
+                          for title in ("First", "Second")]
+        chat_id = "12340000-0000-0000-0000-000000000001"
+        chat = session_fingerprint(chat_id)
+        other = "b" * 64
+        access_file = self.board.root / "claim-access.html"
+        url = f"http://127.0.0.1:{self.port}/tasks"
+        access_file.write_text(f'<meta name="taskboard-url" content="{url}">'
+                               f'<meta name="taskboard-agent-token" content="{agent}">', encoding="utf-8")
+        fixture = SimpleNamespace(url=url, access_file=access_file, command="bind",
+                                  task=task_a, machine=device["worker_name"])
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": chat_id.upper(), "TASKBOARD_AGENT_TOKEN": ""}):
+            schedule(fixture)
+            schedule(fixture)
+        self.request("tasks/" + task_a + "/machine", agent, {"machine_id": device["id"], "codex_session": other})
+        self.request("tasks/" + task_b + "/machine", agent, {"machine_id": device["id"], "codex_session": chat})
+        self.request("tasks/" + task_b + "/machine", agent, {"machine_id": None, "codex_session": chat})
+        with self.board.db() as db:
+            claimed, switched, released = [row[0] for row in db.execute(
+                "SELECT started FROM codex_claims WHERE session=? ORDER BY id", (chat,))]
+            other_start = db.execute("SELECT started FROM codex_claims WHERE session=?", (other,)).fetchone()[0]
+        between = (claimed + switched) / 2
+        receipts = [["1" * 64, chat, claimed - 1, 900],
+                    ["2" * 64, chat, between, 80], ["3" * 64, chat, between, 30],
+                    ["4" * 64, other, other_start + 1, 40], ["5" * 64, chat, (switched + released) / 2, 20],
+                    ["6" * 64, chat, released + 1, 1000]]
+        self.request(route, token, {"codex_task_receipts": [["7"*64, "raw-uuid", between, 1]]}, status=400)
+        for _ in range(2):
+            self.assertTrue(self.request(route, token, {"codex_task_receipts": receipts})["task_receipts_accepted"])
+        public = self.request("progress/" + task_a)["codex_usage"]
+        self.assertEqual(public, {"tokens": 150, "calls": 3, "sessions": 2,
+                                 "by_session": [{"tokens": 110, "calls": 2}, {"tokens": 40, "calls": 1}]})
+        self.assertEqual(self.request("progress/" + task_b)["codex_usage"]["tokens"], 20)
+        cards = {card["id"]: card for card in self.request("dashboard")["tasks"]}
+        self.assertEqual(cards[task_a]["codex_usage"], {"tokens": 150, "calls": 3, "sessions": 2})
+        self.assertEqual(self.request("tasks/" + task_a, self.owner)["codex_usage"], public)
+
+    def test_codex_totals_add_every_reporter_and_ignore_replayed_snapshots(self):
+        reports = []
+        for n in range(2):
+            name = f"codex-reporter-{n}"
+            machine = self.request("machines", self.owner, {"label": name, "worker_name": name}, status=201)["id"]
+            token = self.request("machines/" + machine + "/telemetry", self.owner)["token"]
+            reports.append(("telemetry/" + name, token))
+        sample = {"since": 1700000000, "tokens": 120, "calls": 2, "top_model": None, "tps": None}
+        self.request(*reports[0], {"codex_usage": sample})
+        self.request(*reports[1], {"codex_usage": {**sample, "tokens": 150, "calls": 5}})
+        self.request(*reports[0], {"codex_usage": {**sample, "tokens": 30, "calls": 1}})
+        self.request(*reports[1], {"cpu": 10})
+        total = self.request("dashboard")["codex_usage"]
+        self.assertEqual((total["tokens"], total["calls"], total["reporters"]), (270, 7, 2))
+        self.request(*reports[0], {"codex_usage": {**sample, "since": 1700000100, "tokens": 0, "calls": 0}})
+        self.request(*reports[0], {"codex_usage": sample})
+        total = self.request("dashboard")["codex_usage"]
+        self.assertEqual((total["tokens"], total["calls"], total["since"]), (150, 5, 1700000000))
+
 
 class CodexActivityTest(unittest.TestCase):
     def test_main_and_nested_children_count_once_and_stale_turns_do_not_count(self):
@@ -444,6 +505,25 @@ class CodexUsageTest(unittest.TestCase):
         self.assertEqual(restarted.refresh(now=self.since + 22), {
             "since": self.since, "tokens": 90, "calls": 3, "top_model": "gpt-example", "tps": 3.0,
         })
+
+    def test_task_receipt_outbox_includes_descendants_and_survives_restart(self):
+        root, child, nested = [f"12340000-0000-0000-0000-{n:012d}" for n in range(3)]
+        with closing(sqlite3.connect(self.state)) as db, db:
+            db.execute("CREATE TABLE thread_spawn_edges(child_thread_id TEXT, parent_thread_id TEXT, status TEXT)")
+            db.executemany("INSERT INTO thread_spawn_edges VALUES (?,?,?)",
+                           [(child, root, "closed"), (nested, child, "closed")])
+        event = self.receipt(3, "new", 80, 25, 80, thread=nested)
+        self.rollout("nested", [event])
+        self.rollout("fork", [event])
+        meter = UsageMeter(self.home, self.ledger, self.since)
+        self.assertEqual(meter.refresh(now=self.since+4)["tokens"], 80)
+        pending = meter.pending_task_receipts()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0][1:], (session_fingerprint(root), self.since+3, 80))
+        restarted = UsageMeter(self.home, self.ledger, self.since)
+        self.assertEqual(restarted.pending_task_receipts(), pending)
+        restarted.acknowledge_task_receipts(pending)
+        self.assertEqual(restarted.pending_task_receipts(), [])
 
 
 class ZipTest(unittest.TestCase):

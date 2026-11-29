@@ -29,6 +29,8 @@ To publish local Windows Codex activity, add `codex_home` to the reporter's priv
 
 Set `codex_usage_since` to a Unix timestamp in the same configuration to publish cumulative Codex usage. Keep `codex_usage.py` beside the reporter and its `codex-usage.sqlite3` ledger across restarts. The public dashboard receives aggregate tokens, model responses with a usage receipt, the most-called model, and cumulative output tokens per second. TPS divides sampled output tokens by total eligible time between consecutive receipts for the same turn and model. Intervals with missing receipts, interruptions, or unconfirmed tool completion are skipped. A confirmed tool return starts the interval after the tool finishes. Conversation content and response identifiers stay on the device.
 
+In each Codex chat, run `python -m taskboard.client bind TASK_ID DEVICE` to record the start of its claim. The service attributes each model receipt to the task claimed by the parent chat at the time of the receipt, including nested agents. A later bind changes attribution going forward. Task cards show aggregate usage, and task details show anonymous totals by claim session. To attribute usage, the reporter sends token counts, receipt times, and hashed receipt and session identifiers. The dashboard adds the reported cumulative tokens and calls from each device, including unclaimed usage. An explicit reporter reset starts a new window for that device's dashboard totals.
+
 ### Run on LA
 
 The installer uses the existing coordinator at `127.0.0.1:8787`, its token file, the existing Nginx site, and a locally available Docker image.

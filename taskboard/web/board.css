@@ -164,6 +164,11 @@ details form { margin-top: 13px; }
 .work-card:hover { border-color: var(--lane-accent); }
 .work-card h4 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin: 0; font-size: .88rem; line-height: 1.32; }
 .rail-detail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: .74rem; }
+.task-usage-line { display: block; color: #245c4b; font-size: .76rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.task-row .task-usage-line { margin-top: 4px; }
+#task-usage .task-usage-line { font-size: .92rem; margin: 0; }
+.task-usage-sessions { display: grid; gap: 5px; padding: 0; margin: 10px 0 0; list-style: none; }
+.task-usage-sessions li { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; font-size: .83rem; }
 .rail-progress { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 8px; align-items: start; margin-top: auto; }
 .rail-progress .meter { grid-column: 1; grid-row: 1; }
 .rail-progress .meter-label, .rail-progress small { font-size: .72rem; }

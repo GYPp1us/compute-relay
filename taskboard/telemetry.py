@@ -102,12 +102,15 @@ def report_forever(endpoint=None, token=None, codex_home=None, usage_meter=None)
     while True:
         try:
             count = counter(codex_home) if counter else None
+            task_receipts = []
             try:
                 usage = usage_meter.refresh() if usage_meter else None
+                if usage_meter:
+                    task_receipts = usage_meter.pending_task_receipts()
             except (OSError, sqlite3.Error):
                 usage = None
             now = time.monotonic()
-            if count == last_count and usage == last_usage and now - last_report < 10:
+            if not task_receipts and count == last_count and usage == last_usage and now - last_report < 10:
                 time.sleep(2)
                 continue
             ticks = cpu_ticks()
@@ -123,11 +126,12 @@ def report_forever(endpoint=None, token=None, codex_home=None, usage_meter=None)
                                  "disk": round(100 * disk.used / disk.total),
                                  "hardware": {**specs, "ram_bytes": ram}, "in_use": recent_input(),
                                  "codex_active_main": main, "codex_active_subagents": children,
-                                 "codex_usage": usage}).encode()
-            with urlopen(Request(endpoint, data=report, headers=headers), timeout=5):
-                pass
+                                 "codex_usage": usage, "codex_task_receipts": task_receipts}).encode()
+            with urlopen(Request(endpoint, data=report, headers=headers), timeout=5) as response:
+                if task_receipts and json.load(response).get("task_receipts_accepted"):
+                    usage_meter.acknowledge_task_receipts(task_receipts)
             last_report, last_count, last_usage = now, count, usage
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, sqlite3.Error):
             pass
         time.sleep(2 if counter else 10)
 

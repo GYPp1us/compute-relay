@@ -18,12 +18,13 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
-from .codex_usage import MODEL
+from .codex_usage import MODEL, RECEIPT_BATCH
 
 
 WEB = Path(__file__).with_name("web")
 BASE = "/tasks/"
 KEY = re.compile(r"[0-9a-f]{32}")
+FINGERPRINT = re.compile(r"[0-9a-f]{64}")
 GITHUB = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/[0-9]+(?:[?#][^\s]*)?")
 TASK_CONTENT_FIELDS = {"title": 180, "public_title": 180, "body": 100_000, "github": 2048}
 STATES = {"waiting", "working", "reply", "completed"}
@@ -67,6 +68,17 @@ CREATE TABLE IF NOT EXISTS files (
 );
 CREATE TABLE IF NOT EXISTS agent_activity (
     name TEXT PRIMARY KEY, seen REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS codex_claims (
+    id INTEGER PRIMARY KEY, session TEXT NOT NULL, started REAL NOT NULL, task_id TEXT REFERENCES tasks(id)
+);
+CREATE INDEX IF NOT EXISTS codex_claims_by_session ON codex_claims(session, started DESC, id DESC);
+CREATE TABLE IF NOT EXISTS counted_task_receipts (
+    fingerprint TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS task_session_usage (
+    task_id TEXT NOT NULL REFERENCES tasks(id), session TEXT NOT NULL, first_seen REAL NOT NULL,
+    tokens INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY(task_id,session)
 );
 CREATE INDEX IF NOT EXISTS files_for_task ON files(task_id, update_id, run_id);
 CREATE INDEX IF NOT EXISTS updates_for_task ON updates(task_id, id);
@@ -176,6 +188,18 @@ def codex_usage_info(value):
             or (tps is not None and (type(tps) not in (int, float) or not 0 <= tps <= 2**53 - 1))):
         raise Problem(400, "无效的 Codex 用量统计")
     return {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps}
+
+
+def codex_task_receipts(value):
+    if not isinstance(value, list) or len(value) > RECEIPT_BATCH:
+        raise Problem(400, "无效的任务用量回执批次")
+    for row in value:
+        if (not isinstance(row, list) or len(row) != 4 or
+                any(not isinstance(key, str) or not FINGERPRINT.fullmatch(key) for key in row[:2]) or
+                type(row[2]) not in (int, float) or not 0 < row[2] <= 253402300799 or
+                type(row[3]) is not int or not 0 <= row[3] <= 2**53 - 1):
+            raise Problem(400, "无效的任务用量回执")
+    return value
 
 
 class Board:
@@ -292,18 +316,29 @@ class Board:
             "SELECT id,state,body,created FROM updates WHERE task_id=? AND kind='progress' ORDER BY id DESC",
             (task_id,))]
 
+    @staticmethod
+    def task_usage(db, task_id):
+        by_session = [dict(row) for row in db.execute("""SELECT tokens,calls FROM task_session_usage
+                         WHERE task_id=? ORDER BY first_seen,session""", (task_id,))]
+        if not by_session:
+            return None
+        return {"tokens": sum(row["tokens"] for row in by_session),
+                "calls": sum(row["calls"] for row in by_session),
+                "sessions": len(by_session), "by_session": by_session}
+
     def progress(self, task_id):
         with self.db() as db:
             db.execute("BEGIN")
             task = self.task(db, task_id)
             updates = self.progress_history(db, task_id)
+            usage = self.task_usage(db, task_id)
         latest = updates[0] if updates else None
         state = self.progress_state(task["state"])
         return {"title": task["public_title"] or "任务进度", "state": state,
                 "estimate": display_estimate(state, task["estimate"]),
                 "updated": max(latest["created"] if latest else task["created"], task["plan_updated"] or 0),
                 "steps": json.loads(task["public_steps"]), "plan_revision": task["plan_revision"],
-                "updates": updates, "share_url": self.progress_link(task_id)}
+                "updates": updates, "share_url": self.progress_link(task_id), "codex_usage": usage}
 
     def detail(self, task_id):
         with self.db() as db:
@@ -318,6 +353,7 @@ class Board:
             task.pop("note")
             task["files"] = [self.file_info(row) for row in self.files_for(db, task_id)]
             task["updates"] = self.progress_history(db, task_id)
+            task["codex_usage"] = self.task_usage(db, task_id)
             task["runs"] = [dict(row) for row in db.execute(
                 "SELECT * FROM runs WHERE task_id=? ORDER BY created DESC", (task_id,))]
         task["share_url"] = self.progress_link(task_id)
@@ -579,14 +615,18 @@ class Board:
             machines = self.machine_views(db, public)
             working_agents = db.execute("SELECT COUNT(*) FROM agent_activity WHERE seen>?",
                                         (now - AGENT_WINDOW,)).fetchone()[0]
-            usage_row = db.execute("""SELECT label,codex_usage,codex_usage_sampled FROM machines
+            usage_rows = db.execute("""SELECT label,codex_usage,codex_usage_sampled FROM machines
                                       WHERE codex_usage IS NOT NULL
-                                      ORDER BY codex_usage_sampled DESC,id LIMIT 1""").fetchone()
+                                      ORDER BY codex_usage_sampled DESC,id""").fetchall()
             tasks = []
             for row in db.execute("""SELECT id,title,public_title,public_steps,state,machine_id,estimate,created,updated,
+                usage.tokens AS usage_tokens,usage.calls AS usage_calls,usage.sessions AS usage_sessions,
                 (SELECT body FROM updates WHERE task_id=tasks.id AND kind='progress' AND trim(body)<>''
                  ORDER BY id DESC LIMIT 1) AS note
-                FROM tasks ORDER BY updated DESC, id"""):
+                FROM tasks LEFT JOIN (
+                    SELECT task_id,SUM(tokens) AS tokens,SUM(calls) AS calls,COUNT(*) AS sessions
+                    FROM task_session_usage GROUP BY task_id
+                ) AS usage ON usage.task_id=tasks.id ORDER BY updated DESC,id"""):
                 state = self.progress_state(row["state"])
                 task = {"id": row["id"], "title": row["title"] if owner else row["public_title"] or "任务进度",
                         "state": state, "estimate": display_estimate(state, row["estimate"]),
@@ -597,6 +637,9 @@ class Board:
                 task.update(step=(current or upcoming) if state != "completed" else None,
                             steps_done=sum(step["state"] == "done" for step in steps),
                             steps_total=len(steps))
+                if row["usage_sessions"]:
+                    task["codex_usage"] = {"tokens": row["usage_tokens"], "calls": row["usage_calls"],
+                                           "sessions": row["usage_sessions"]}
                 if public or owner:
                     task["note"] = first_line(row["note"] or "")
                 if not public:
@@ -609,9 +652,14 @@ class Board:
         result = {"machines": machines, "tasks": tasks, "working_agents": working_agents,
                   "codex_active_main": main, "codex_active_subagents": children,
                   "codex_active_agents": main + children if reports else None, "codex_usage": None}
-        if usage_row:
+        if usage_rows:
+            usage_row = usage_rows[0]
+            totals = [json.loads(row["codex_usage"]) for row in usage_rows]
             sampled = usage_row["codex_usage_sampled"]
-            result["codex_usage"] = {**json.loads(usage_row["codex_usage"]), "label": usage_row["label"],
+            result["codex_usage"] = {**totals[0], "label": usage_row["label"], "reporters": len(totals),
+                                     "since": min(usage["since"] for usage in totals),
+                                     "tokens": sum(usage["tokens"] for usage in totals),
+                                     "calls": sum(usage["calls"] for usage in totals),
                                      "sampled": sampled, "live": now - sampled < CODEX_REPORT_WINDOW}
         if owner:
             workers = self.workers or []
@@ -635,6 +683,23 @@ class Board:
                 raise Problem(409, "这个 Relay 节点已录入") from None
         return {"id": ident}
 
+    def record_task_receipts(self, db, receipts):
+        changed = set()
+        for fingerprint, session, appeared, tokens in receipts:
+            claim = db.execute("""SELECT task_id FROM codex_claims WHERE session=? AND started<=?
+                                  ORDER BY started DESC,id DESC LIMIT 1""", (session, appeared)).fetchone()
+            if not claim or claim["task_id"] is None:
+                continue
+            task_id = claim["task_id"]
+            if db.execute("INSERT OR IGNORE INTO counted_task_receipts VALUES (?)", (fingerprint,)).rowcount:
+                db.execute("""INSERT INTO task_session_usage VALUES (?,?,?,?,1)
+                    ON CONFLICT(task_id,session) DO UPDATE SET tokens=tokens+excluded.tokens,calls=calls+1,
+                        first_seen=MIN(first_seen,excluded.first_seen)""", (task_id, session, appeared, tokens))
+                changed.add(task_id)
+        for task_id in changed:
+            self.touch(db, task_id)
+        return changed
+
     def telemetry(self, name, token, data):
         if not self.matches(token, "telemetry", name):
             raise Problem(401, "设备凭证无效")
@@ -648,17 +713,30 @@ class Board:
             raise Problem(400, "活跃 Codex 代理数量必须是非负整数")
         hardware = json.dumps(hardware_info(data["hardware"]), ensure_ascii=False) if "hardware" in data else None
         usage = data.get("codex_usage")
-        usage = json.dumps(codex_usage_info(usage)) if usage is not None else None
+        usage = codex_usage_info(usage) if usage is not None else None
+        receipts = codex_task_receipts(data.get("codex_task_receipts", []))
         now = time.time()
         with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if usage:
+                machine = db.execute("SELECT codex_usage FROM machines WHERE worker_name=?", (name,)).fetchone()
+                if machine and machine["codex_usage"]:
+                    previous = json.loads(machine["codex_usage"])
+                    if usage["since"] < previous["since"] or (usage["since"] == previous["since"] and
+                            any(usage[key] < previous[key] for key in ("tokens", "calls"))):
+                        usage = None
             updated = db.execute("""UPDATE machines SET cpu=?,memory=?,disk=?,sampled=?,in_use=?,
                                       hardware=COALESCE(?,hardware),codex_active_main=?,codex_active_subagents=?,
                                       codex_usage=COALESCE(?,codex_usage),codex_usage_sampled=COALESCE(?,codex_usage_sampled)
                                       WHERE worker_name=?""",
-                                 (*values, now, in_use, hardware, main, children, usage, now if usage else None, name))
+                                 (*values, now, in_use, hardware, main, children,
+                                  json.dumps(usage) if usage else None, now if usage else None, name))
             if not updated.rowcount:
                 raise Problem(404, "设备未录入")
-        return {"ok": True}
+            changed = self.record_task_receipts(db, receipts)
+        if changed:
+            self.notify()
+        return {"ok": True, **({"task_receipts_accepted": True} if receipts else {})}
 
     def heartbeat(self, data):
         name = field(data, "agent", 100)
@@ -674,21 +752,35 @@ class Board:
 
     def bind(self, task_id, data):
         ident = data.get("machine_id")
+        session = data.get("codex_session")
         if "machine_id" not in data or (ident is not None and (not isinstance(ident, str) or not KEY.fullmatch(ident))):
             raise Problem(400, "请提供设备 ID，解绑时传 null")
+        if session is not None and (not isinstance(session, str) or not FINGERPRINT.fullmatch(session)):
+            raise Problem(400, "无效的 Codex 会话标识")
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             task = self.task(db, task_id)
-            if task["machine_id"] == ident:
-                return {"task_id": task_id, "machine_id": ident}
-            if db.execute("""SELECT 1 FROM runs WHERE task_id=?
-                              AND state IN ('submitting','pending','running')""", (task_id,)).fetchone():
-                raise Problem(409, "任务运行结束后才能切换设备")
-            if ident is not None and not db.execute("SELECT 1 FROM machines WHERE id=?", (ident,)).fetchone():
-                raise Problem(404, "找不到录入的设备")
-            db.execute("UPDATE tasks SET machine_id=? WHERE id=?", (ident, task_id))
-            self.touch(db, task_id)
-        self.notify()
+            changed = task["machine_id"] != ident
+            if changed:
+                if db.execute("""SELECT 1 FROM runs WHERE task_id=?
+                                  AND state IN ('submitting','pending','running')""", (task_id,)).fetchone():
+                    raise Problem(409, "任务运行结束后才能切换设备")
+                if ident is not None and not db.execute("SELECT 1 FROM machines WHERE id=?", (ident,)).fetchone():
+                    raise Problem(404, "找不到录入的设备")
+                db.execute("UPDATE tasks SET machine_id=? WHERE id=?", (ident, task_id))
+                self.touch(db, task_id)
+            if session:
+                latest = db.execute("""SELECT task_id FROM codex_claims WHERE session=?
+                                       ORDER BY started DESC,id DESC LIMIT 1""", (session,)).fetchone()
+                previous = latest["task_id"] if latest else None
+                if ident is not None and previous != task_id:
+                    db.execute("INSERT INTO codex_claims(session,started,task_id) VALUES (?,?,?)",
+                               (session, time.time(), task_id))
+                elif ident is None and previous == task_id:
+                    db.execute("INSERT INTO codex_claims(session,started,task_id) VALUES (?,?,NULL)",
+                               (session, time.time()))
+        if changed:
+            self.notify()
         return {"task_id": task_id, "machine_id": ident}
 
     def start(self, task_id, data):
