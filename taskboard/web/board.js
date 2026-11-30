@@ -362,12 +362,12 @@ function renderUsage(usage) {
     const counts = speeds || {unknown: 1};
     const total = Object.values(counts).reduce((a, b) => a + b, 0);
     const tiers = Object.keys(speedNames).filter(tier => counts[tier] > 0);
-    const parts = tiers.map(tier => '<i data-speed="' + tier + '" style="flex-grow:' + counts[tier] + '"></i>').join("");
+    const parts = tiers.map(tier => '<i data-speed="' + tier + '" data-calls="' + counts[tier] + '"></i>').join("");
     const breakdown = tiers.map(tier => speedNames[tier] + ' ' + (100 * counts[tier] / total).toFixed(1) + '%').join(' · ');
     return '<li><details data-model="' + escapeText(model) + '"' + (expanded.has(model) ? ' open' : '') +
       '><summary><span>' + escapeText(model) + '</span><strong>' + label + '</strong></summary>' +
       '<p>该模型内：' + breakdown + '</p></details><div class="model-track" role="img" aria-label="' +
-      escapeText(model) + ' 占总调用 ' + label + '，' + breakdown + '"><div style="width:' + percent + '%">' +
+      escapeText(model) + ' 占总调用 ' + label + '，' + breakdown + '"><div data-share="' + percent + '">' +
       parts + '</div></div></li>';
   }).join("");
   const money = Number.isFinite(usage?.api_value_usd) ? dollars.format(usage.api_value_usd) : "—";
@@ -391,6 +391,10 @@ function renderUsage(usage) {
     (models ? '<ol>' + models + '</ol><div class="speed-legend">' +
       Object.entries(speedNames).map(([tier, name]) => '<span><i data-speed="' + tier + '"></i>' + name + '</span>').join("") +
       '</div>' : '<p class="hint">等待模型分布上报</p>') + '</section>';
+  for (const bar of document.querySelectorAll(".model-track > div")) {
+    bar.style.width = bar.dataset.share + "%";
+    for (const segment of bar.children) segment.style.flexGrow = segment.dataset.calls;
+  }
   renderPeakChart(document.querySelector(".peak-chart"), usage?.peak_history, selection, refocus);
 }
 
