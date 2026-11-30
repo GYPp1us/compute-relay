@@ -28,6 +28,8 @@ API_RATES = {
     "gpt-6.2-sol": (2000, 100, 2500, 10000),
 }
 LONG_CONTEXT = 272_000
+# March 1, 2027 at 00:00 Pacific (08:00 UTC), per the GPT-6.2 API pricing schedule.
+ULTRAFAST_LIST_PRICE_START = datetime.fromisoformat("2027-03-01T08:00:00+00:00").timestamp()
 CALLS = {"function_call", "custom_tool_call", "local_shell_call", "mcp_tool_call"}
 OUTPUTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output", "mcp_tool_call_output"}
 DISCONTINUITIES = {"task_started", "task_complete", "turn_aborted", "stream_error", "error", "user_message",
@@ -62,6 +64,29 @@ CREATE TABLE IF NOT EXISTS api_totals (
     since INTEGER PRIMARY KEY, tokens INTEGER NOT NULL, nanos INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS api_replays (since INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS api_speed_replays (since INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS api_speed_receipts (
+    since INTEGER NOT NULL, fingerprint TEXT NOT NULL, model TEXT NOT NULL, tier TEXT NOT NULL,
+    extra INTEGER NOT NULL, evidence INTEGER NOT NULL,
+    PRIMARY KEY(since,fingerprint)
+);
+CREATE TABLE IF NOT EXISTS api_speed_totals (since INTEGER PRIMARY KEY, extra INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS model_speed_totals (since INTEGER NOT NULL, model TEXT NOT NULL, tier TEXT NOT NULL,
+    calls INTEGER NOT NULL, PRIMARY KEY(since,model,tier));
+CREATE TRIGGER IF NOT EXISTS sum_speed_receipts AFTER INSERT ON api_speed_receipts BEGIN
+    INSERT INTO api_speed_totals VALUES(new.since,new.extra)
+    ON CONFLICT(since) DO UPDATE SET extra=extra+new.extra;
+    INSERT INTO model_speed_totals VALUES(new.since,new.model,new.tier,1)
+    ON CONFLICT(since,model,tier) DO UPDATE SET calls=calls+1;
+END;
+CREATE TRIGGER IF NOT EXISTS revise_speed_tier AFTER UPDATE OF tier ON api_speed_receipts WHEN new.tier!=old.tier BEGIN
+    UPDATE model_speed_totals SET calls=calls-1 WHERE since=old.since AND model=old.model AND tier=old.tier;
+    INSERT INTO model_speed_totals VALUES(new.since,new.model,new.tier,1)
+    ON CONFLICT(since,model,tier) DO UPDATE SET calls=calls+1;
+END;
+CREATE TRIGGER IF NOT EXISTS revise_speed_receipt AFTER UPDATE OF extra ON api_speed_receipts BEGIN
+    UPDATE api_speed_totals SET extra=extra+new.extra-old.extra WHERE since=new.since;
+END;
 CREATE TRIGGER IF NOT EXISTS sum_api_receipts AFTER INSERT ON api_receipts BEGIN
     INSERT INTO api_totals VALUES (new.since,new.tokens,new.nanos)
     ON CONFLICT(since) DO UPDATE SET tokens=tokens+new.tokens,nanos=nanos+new.nanos;
@@ -144,6 +169,7 @@ class Rollout:
     def __init__(self, saved=None, model=None):
         saved = saved or {}
         self.model = saved.get("model", model_name(model))
+        self.tier_settings = saved.get("tier_settings", {})
         self.turn = saved.get("turn")
         self.previous = saved.get("previous")
         self.pending = set(saved.get("pending", []))
@@ -152,7 +178,7 @@ class Rollout:
         self.uncertain = saved.get("uncertain", False)
 
     def state(self):
-        return json.dumps({"model": self.model, "turn": self.turn, "previous": self.previous,
+        return json.dumps({"model": self.model, "tier_settings": self.tier_settings, "turn": self.turn, "previous": self.previous,
                            "pending": sorted(self.pending), "expected": sorted(self.expected),
                            "ready": self.ready, "uncertain": self.uncertain}, separators=(",", ":"))
 
@@ -174,6 +200,10 @@ class Rollout:
             self.turn, self.model = turn, model
         elif kind == "event_msg":
             event = payload.get("type")
+            if event == "thread_settings_applied" and isinstance(payload.get("thread_id"), str):
+                settings = payload.get("thread_settings")
+                if isinstance(settings, dict):
+                    self.tier_settings[payload["thread_id"]] = [settings.get("model"), settings.get("service_tier")]
             if event == "model_reroute":
                 model = model_name(payload.get("to_model"))
                 if model != "unknown" and model != self.model:
@@ -188,6 +218,23 @@ class Rollout:
                 self.tool(payload, record.get("timestamp"))
         elif kind == "token_usage_record":
             return self.receipt(payload, record.get("timestamp"), since)
+        return None
+
+    def speed_multiplier(self, payload, model, appeared):
+        tier = payload.get("service_tier")
+        evidence = 2
+        if tier is None:
+            thread = payload.get("thread_id")
+            settings = self.tier_settings.get(thread) if isinstance(thread, str) else None
+            if not settings or settings[0] != model:
+                return None
+            tier, evidence = settings[1], 1
+        if tier in ("default", "standard"):
+            return "standard", 1, evidence
+        if tier in ("fast", "priority"):
+            return "fast", 2, evidence
+        if tier == "ultrafast":
+            return "ultrafast", (6 if appeared >= ULTRAFAST_LIST_PRICE_START else 3), evidence
         return None
 
     def tool(self, payload, stamp):
@@ -325,6 +372,16 @@ class UsageMeter:
                 if nanos is not None:
                     db.execute("INSERT OR IGNORE INTO api_receipts VALUES (?,?,?,?)",
                                (period, fingerprint, tokens, nanos))
+                speed = rollout.speed_multiplier(record["payload"], model, appeared)
+                if speed is not None:
+                    tier, multiplier, evidence = speed
+                    db.execute("""INSERT INTO api_speed_receipts(since,fingerprint,model,tier,extra,evidence)
+                        SELECT r.since,r.fingerprint,r.model,?,COALESCE(a.nanos,0)*(?-1),? FROM receipts r
+                        LEFT JOIN api_receipts a USING(since,fingerprint)
+                        WHERE r.since=? AND r.fingerprint=? AND r.model=? AND r.tokens=?
+                        ON CONFLICT(since,fingerprint) DO UPDATE SET tier=excluded.tier,extra=excluded.extra,
+                            evidence=excluded.evidence WHERE excluded.evidence>api_speed_receipts.evidence""",
+                               (tier, multiplier, evidence, period, fingerprint, model, tokens))
                 if inserted.rowcount:
                     session = root_session(record["payload"].get("thread_id"), parents)
                     if session:
@@ -342,7 +399,9 @@ class UsageMeter:
         with closing(sqlite3.connect(self.ledger, timeout=2)) as db, db:
             if not self.initialized:
                 db.executescript(SCHEMA)
-                if db.execute("INSERT OR IGNORE INTO api_replays VALUES (?)", (self.since,)).rowcount:
+                base_replay = db.execute("INSERT OR IGNORE INTO api_replays VALUES (?)", (self.since,)).rowcount
+                speed_replay = db.execute("INSERT OR IGNORE INTO api_speed_replays VALUES (?)", (self.since,)).rowcount
+                if base_replay or speed_replay:
                     db.execute("UPDATE cursors SET offset=0,state='{}' WHERE since=?", (self.since,))
             for filename, model in rows:
                 try:
@@ -360,7 +419,12 @@ class UsageMeter:
             models = db.execute("""SELECT model,calls FROM model_totals WHERE since=? AND model<>'unknown'
                                  ORDER BY calls DESC,tokens DESC,model LIMIT ?""",
                                 (self.since, MODEL_SAMPLE_LIMIT)).fetchall()
-            priced = db.execute("SELECT tokens,nanos FROM api_totals WHERE since=?", (self.since,)).fetchone()
+            priced = db.execute("""SELECT tokens,nanos,COALESCE(extra,0) FROM api_totals
+                                   LEFT JOIN api_speed_totals USING(since) WHERE since=?""", (self.since,)).fetchone()
+            speeds = {}
+            for model, tier, count in db.execute("SELECT model,tier,calls FROM model_speed_totals WHERE since=? AND calls>0",
+                                                  (self.since,)):
+                speeds.setdefault(model, {})[tier] = count
             history = rolling_peaks(db, self.since, now)
             peak = db.execute("""SELECT output_sample / seconds AS tps, appeared FROM receipts
                                  WHERE since=? AND seconds>0 AND appeared>? AND appeared<=?
@@ -370,9 +434,10 @@ class UsageMeter:
         self.scan_since = max(self.since, int(now) - 60)
         result = {"since": self.since, "tokens": tokens, "calls": calls,
                 "top_model": models[0][0] if models else None, "tps": round(output / seconds, 2) if seconds else None,
-                "models": [{"model": model, "calls": count} for model, count in models]}
+                "models": [{"model": model, "calls": count, **({"speeds": speeds[model]} if model in speeds else {})}
+                           for model, count in models]}
         if priced:
-            result.update(api_priced_tokens=priced[0], api_value_nanos=priced[1])
+            result.update(api_priced_tokens=priced[0], api_value_nanos=priced[1]+priced[2], api_speed_nanos=priced[2])
         if peak:
             result["recent_peak"] = {"tps": round(peak[0], 2), "at": peak[1]}
         result["peak_history"] = history

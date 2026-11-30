@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS quota_status (
 CREATE TABLE IF NOT EXISTS quota_usage (
     id INTEGER PRIMARY KEY CHECK(id=1), sampled INTEGER NOT NULL, windows TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS quota_usage_history (sampled INTEGER PRIMARY KEY, windows TEXT NOT NULL);
+INSERT OR IGNORE INTO quota_usage_history SELECT sampled,windows FROM quota_usage;
 CREATE INDEX IF NOT EXISTS files_for_task ON files(task_id, update_id, run_id);
 CREATE INDEX IF NOT EXISTS updates_for_task ON updates(task_id, id);
 CREATE INDEX IF NOT EXISTS runs_for_task ON runs(task_id, created);
@@ -211,7 +213,14 @@ def codex_usage_info(value):
                 or type(count) is not int or not 0 < count <= calls):
             raise Problem(400, "无效的 Codex 模型用量分布")
         names.add(name)
-        counts.append({"model": name, "calls": count})
+        entry = {"model": name, "calls": count}
+        if "speeds" in item:
+            speeds = item["speeds"]
+            if (not isinstance(speeds, dict) or not set(speeds) <= {"standard", "fast", "ultrafast"}
+                    or any(type(n) is not int or n < 0 for n in speeds.values()) or sum(speeds.values()) > count):
+                raise Problem(400, "无效的速度档调用分布")
+            entry["speeds"] = speeds
+        counts.append(entry)
     if sum(item["calls"] for item in counts) > calls:
         raise Problem(400, "模型调用次数超过总量")
     result = {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps, "models": counts}
@@ -231,12 +240,17 @@ def codex_usage_info(value):
                 or not since <= peak["at"] <= 253402300799):
             raise Problem(400, "无效的实时最高 TPS")
         result["recent_peak"] = {"tps": peak["tps"], "at": peak["at"]}
-    if "api_value_nanos" in value or "api_priced_tokens" in value:
+    if "api_value_nanos" in value or "api_priced_tokens" in value or "api_speed_nanos" in value:
         nanos, priced = (value.get(key) for key in ("api_value_nanos", "api_priced_tokens"))
         if (type(nanos) is not int or not 0 <= nanos <= 2**53 - 1
                 or type(priced) is not int or not 0 <= priced <= tokens or (nanos and not priced)):
             raise Problem(400, "无效的 API 估值")
         result.update(api_value_nanos=nanos, api_priced_tokens=priced)
+        if "api_speed_nanos" in value:
+            speed = value["api_speed_nanos"]
+            if type(speed) is not int or not 0 <= speed <= nanos:
+                raise Problem(400, "无效的速度档估值")
+            result["api_speed_nanos"] = speed
     return result
 
 
@@ -464,6 +478,41 @@ class Board:
         with self.db() as conn:
             return quota_view(conn.execute("SELECT * FROM quota_status WHERE id=1").fetchone())
 
+    def quota_usage(self, db):
+        sample = db.execute("SELECT sampled,windows FROM quota_usage WHERE id=1").fetchone()
+        if not sample:
+            return None
+        end = sample["sampled"]
+        windows = json.loads(sample["windows"])
+        history = [(row["sampled"], json.loads(row["windows"])) for row in db.execute(
+            "SELECT sampled,windows FROM quota_usage_history WHERE sampled BETWEEN ? AND ? ORDER BY sampled",
+            (end - 7200, end))]
+        for window in windows:
+            if window["reset"] is None:
+                continue
+            first, previous = None, None
+            for stamp, entries in history:
+                reading = next((w["used"] for w in entries if w["minutes"] == window["minutes"]
+                                and w["reset"] == window["reset"]), None)
+                if reading is None:
+                    first, previous = None, None
+                    continue
+                if first is None or reading < previous:
+                    first = (stamp, reading)
+                previous = reading
+            if first is not None and end - first[0] >= 600:
+                span = end - first[0]
+                consumed = window["used"] - first[1]
+                window["trend_seconds"] = span
+                if consumed > 0:
+                    eta = end + (100 - window["used"]) * span / consumed
+                    window["forecast"] = "before_reset" if eta < window["reset"] else "after_reset"
+                    if eta < window["reset"]:
+                        window["exhausts_at"] = round(eta)
+                else:
+                    window["forecast"] = "idle"
+        return {"sampled": end, "windows": windows}
+
     def set_quota_usage(self, data):
         sampled, windows = data.get("sampled"), data.get("windows")
         if (type(sampled) is not int or not 0 < sampled <= time.time() + 60
@@ -480,9 +529,12 @@ class Board:
                 raise Problem(400, "无效的额度窗口")
             clean.append({"minutes": minutes, "used": used, "reset": reset})
         with self.db() as db:
+            encoded = json.dumps(clean)
             db.execute("""INSERT INTO quota_usage VALUES (1,?,?)
                 ON CONFLICT(id) DO UPDATE SET sampled=excluded.sampled, windows=excluded.windows
-                WHERE excluded.sampled >= quota_usage.sampled""", (sampled, json.dumps(clean)))
+                WHERE excluded.sampled >= quota_usage.sampled""", (sampled, encoded))
+            db.execute("INSERT OR REPLACE INTO quota_usage_history VALUES (?,?)", (sampled, encoded))
+            db.execute("DELETE FROM quota_usage_history WHERE sampled < ?", (int(time.time()) - 86400,))
         return {"ok": True}
 
     def set_quota(self, data):
@@ -780,7 +832,7 @@ class Board:
         with self.db() as db:
             db.execute("BEGIN")
             quota = self.get_quota(db)
-            sample = db.execute("SELECT sampled,windows FROM quota_usage WHERE id=1").fetchone()
+            quota_usage = self.quota_usage(db)
             machines = self.machine_views(db, public)
             working_agents = db.execute("SELECT COUNT(*) FROM agent_activity WHERE seen>?",
                                         (now - AGENT_WINDOW,)).fetchone()[0]
@@ -821,19 +873,26 @@ class Board:
         result = {"machines": machines, "tasks": tasks, "working_agents": working_agents,
                   "codex_active_main": main, "codex_active_subagents": children,
                   "codex_active_agents": main + children if reports else None, "codex_usage": None,
-                  "quota": quota, "quota_usage": {"sampled": sample["sampled"], "windows": json.loads(sample["windows"])}
-                  if sample else None}
+                  "quota": quota, "quota_usage": quota_usage}
         if usage_rows:
             usage_row = usage_rows[0]
             totals = [json.loads(row["codex_usage"]) for row in usage_rows]
             sampled = usage_row["codex_usage_sampled"]
             calls = sum(usage["calls"] for usage in totals)
             model_counts = Counter()
+            model_speeds = {}
             for report in totals:
                 for entry in report.get("models", []):
                     model_counts[entry["model"]] += entry["calls"]
+                    if "speeds" in entry:
+                        model_speeds.setdefault(entry["model"], Counter()).update(entry["speeds"])
             top_models = [{"model": model, "percent": round(100 * count / calls, 3)}
                           for model, count in sorted(model_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:3]]
+            for item in top_models:
+                name = item["model"]
+                if name in model_speeds:
+                    speeds = model_speeds[name]
+                    item["speeds"] = dict(speeds, unknown=model_counts[name] - sum(speeds.values()))
             priced = [report for report in totals if report.get("api_priced_tokens", 0) > 0]
             peaks = [report["recent_peak"]["tps"] for row, report in zip(usage_rows, totals)
                      if "recent_peak" in report and now - row["codex_usage_sampled"] < CODEX_REPORT_WINDOW
@@ -847,6 +906,8 @@ class Board:
                                      "calls": calls,
                                      "api_value_usd": round(sum(report["api_value_nanos"] for report in priced) / 1e9, 2) if priced else None,
                                      "api_priced_tokens": sum(report["api_priced_tokens"] for report in priced),
+                                     "api_speed_usd": round(sum(report.get("api_speed_nanos", 0) for report in priced) / 1e9, 2)
+                                     if any("api_speed_nanos" in report for report in priced) else None,
                                      "sampled": sampled, "live": now - sampled < CODEX_REPORT_WINDOW}
         if owner:
             workers = self.workers or []
@@ -917,8 +978,15 @@ class Board:
                         usage["models"] = previous.get("models", [])
                     if (usage and usage["since"] == previous["since"] and
                             previous.get("api_priced_tokens", 0) > usage.get("api_priced_tokens", 0)):
-                        for key in ("api_value_nanos", "api_priced_tokens"):
-                            usage[key] = previous[key]
+                        for key in ("api_value_nanos", "api_priced_tokens", "api_speed_nanos"):
+                            if key in previous:
+                                usage[key] = previous[key]
+                            else:
+                                usage.pop(key, None)
+                    elif (usage and usage["since"] == previous["since"] and "api_speed_nanos" in previous
+                          and "api_speed_nanos" not in usage and "api_value_nanos" in usage):
+                        usage["api_speed_nanos"] = previous["api_speed_nanos"]
+                        usage["api_value_nanos"] += previous["api_speed_nanos"]
             updated = db.execute("""UPDATE machines SET cpu=?,memory=?,disk=?,sampled=?,in_use=?,
                                       hardware=COALESCE(?,hardware),codex_active_main=?,codex_active_subagents=?,
                                       codex_usage=COALESCE(?,codex_usage),codex_usage_sampled=COALESCE(?,codex_usage_sampled)

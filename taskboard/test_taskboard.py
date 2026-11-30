@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from taskboard.client import register, schedule
 from taskboard.codex_activity import active_agents
-from taskboard.codex_usage import UsageMeter, api_nanos, session_fingerprint
+from taskboard.codex_usage import ULTRAFAST_LIST_PRICE_START, Rollout, UsageMeter, api_nanos, session_fingerprint
 from taskboard.quota_sync import quota_windows
 from taskboard.server import Board, Handler
 from taskboard.worker import expand_zip
@@ -97,6 +97,35 @@ class TaskBoardTest(unittest.TestCase):
             {"minutes": 10080, "used": 100, "reset": None}]})
         self.request("quota/usage", agent, {"sampled": sample["sampled"], "windows": []}, status=400)
         self.assertEqual(self.request("dashboard")["quota_usage"], sample)
+
+    def test_quota_forecast_uses_samples_in_the_same_cycle(self):
+        end = int(time.time()) - 5
+        reset = end + 7200
+        def send(offset, used, resets=reset):
+            self.request("quota/usage", self.owner, {"sampled": end + offset,
+                         "windows": [{"minutes": 10080, "used": used, "reset": resets}]})
+            return self.request("dashboard")["quota_usage"]["windows"][0]
+        send(-3600, 20)
+        self.assertEqual(send(-1800, 30)["forecast"], "after_reset")
+        self.assertEqual(send(-600, 60)["exhausts_at"], end - 600 + 3000)
+        self.assertNotIn("forecast", send(-100, 8))
+        self.assertNotIn("forecast", send(0, 1, reset + 604800))
+
+    def test_public_speed_mix_and_cost_include_legacy_reporters(self):
+        for name, splits, cost in (("new-node", {"standard": 1, "fast": 2}, 3_000_000_000),
+                                   ("old-node", {}, 1_000_000_000)):
+            ident = self.request("machines", self.owner, {"label": name, "worker_name": name}, status=201)["id"]
+            token = self.request("machines/" + ident + "/telemetry", self.owner)["token"]
+            model = {"model": "gpt-6.2-sol", "calls": 3}
+            usage = {"since": 1700000000, "tokens": 900, "calls": 3, "api_value_nanos": cost, "api_priced_tokens": 900,
+                     "models": [model]}
+            if splits:
+                model["speeds"] = splits
+                usage["api_speed_nanos"] = 1_000_000_000
+            self.request("telemetry/" + name, token, {"codex_usage": usage})
+        usage = self.request("dashboard")["codex_usage"]
+        self.assertEqual(usage["top_models"][0]["speeds"], {"standard": 1, "fast": 2, "unknown": 3})
+        self.assertEqual((usage["api_value_usd"], usage["api_speed_usd"]), (4.0, 1.0))
 
     def test_agent_registers_with_its_access_file_and_download_ticket(self):
         access_file = self.board.root / "access.html"
@@ -596,6 +625,38 @@ class CodexUsageTest(unittest.TestCase):
         sample = UsageMeter(self.home, self.ledger, self.since).refresh()
         self.assertEqual((sample["calls"], sample["tokens"], sample["api_priced_tokens"], sample["api_value_nanos"]),
                          (1, 1010, 1010, 2_520_000))
+
+    def test_speed_pricing_replays_history_and_survives_checkpoints(self):
+        thread = "sample-thread"
+        model = "gpt-6.2-sol"
+        usage = {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10, "total_tokens": 110}
+        def config(t, tier):
+            return self.record(t, "event_msg", type="thread_settings_applied", thread_id=thread,
+                               thread_settings={"model": model, "service_tier": tier})
+        def receipt(t, ident, **extra):
+            return self.record(t, "token_usage_record", thread_id=thread, response_id=ident, usage=usage, **extra)
+        path = self.rollout("speeds", [self.record(0, "turn_context", turn_id="turn", model=model),
+                            config(1, "priority"), receipt(2, "a"), config(3, "ultrafast"), receipt(4, "b")])
+        meter = UsageMeter(self.home, self.ledger, self.since)
+        meter.refresh(now=self.since+5)
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            for table in ("api_speed_replays", "api_speed_receipts", "api_speed_totals", "model_speed_totals"):
+                db.execute(f"DELETE FROM {table}")
+        restarted = UsageMeter(self.home, self.ledger, self.since)
+        sample = restarted.refresh(now=self.since+5)
+        self.assertEqual((sample["api_value_nanos"], sample["api_speed_nanos"], sample["calls"]), (1500000,900000,2))
+        with path.open("a", encoding="utf-8") as f:
+            f.write(receipt(6, "c", service_tier="default") + receipt(7, "d"))
+        sample = UsageMeter(self.home, self.ledger, self.since).refresh(now=self.since+8)
+        self.assertEqual((sample["api_value_nanos"],sample["api_speed_nanos"],sample["calls"]), (2700000,1500000,4))
+        self.assertEqual(sample["models"][0]["speeds"], {"fast": 1, "ultrafast": 2, "standard": 1})
+        rollout = Rollout()
+        rollout.tier_settings[thread] = [model, "ultrafast"]
+        self.assertIsNone(rollout.speed_multiplier({"thread_id": "other"}, model, self.since))
+        self.assertIsNone(rollout.speed_multiplier({"thread_id": thread}, "gpt-6.2-astra", self.since))
+        for offset, factor in ((-1, 3), (0, 6)):
+            self.assertEqual(rollout.speed_multiplier({"thread_id": thread}, model, ULTRAFAST_LIST_PRICE_START + offset),
+                             ("ultrafast", factor, 1))
 
     def test_checkpoint_duplicate_receipts_and_missing_tool_output(self):
         context = self.record(0, "turn_context", turn_id="t1", model="gpt-example")

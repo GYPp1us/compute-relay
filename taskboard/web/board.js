@@ -355,11 +355,20 @@ function renderUsage(usage) {
     ' · ' + time(usage.since) + ' 起累计</span>' +
     (usage.reporters > 1 ? '<span>累计平均 TPS · ' + escapeText(usage.label) + '</span>' : '') +
     '<span>更新于 ' + time(usage.sampled) + '（北京时间）</span>' : "";
-  const models = (usage?.top_models || []).map(({model, percent}) => {
+  const speedNames = {standard: "Standard", fast: "Fast", ultrafast: "Ultrafast", unknown: "未知"};
+  const expanded = new Set(Array.from(document.querySelectorAll(".usage-models details[open]"), el => el.dataset.model));
+  const models = (usage?.top_models || []).map(({model, percent, speeds}) => {
     const label = percent < 0.1 ? "&lt;0.1%" : percent.toFixed(1) + "%";
-    return '<li><div><span title="' + escapeText(model) + '">' + escapeText(model) + '</span><strong>' +
-      label + '</strong></div><meter min="0" max="100" value="' + percent + '" aria-valuetext="' + label + '" aria-label="' +
-      escapeText(model) + ' 调用占比"></meter></li>';
+    const counts = speeds || {unknown: 1};
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    const tiers = Object.keys(speedNames).filter(tier => counts[tier] > 0);
+    const parts = tiers.map(tier => '<i data-speed="' + tier + '" style="flex-grow:' + counts[tier] + '"></i>').join("");
+    const breakdown = tiers.map(tier => speedNames[tier] + ' ' + (100 * counts[tier] / total).toFixed(1) + '%').join(' · ');
+    return '<li><details data-model="' + escapeText(model) + '"' + (expanded.has(model) ? ' open' : '') +
+      '><summary><span>' + escapeText(model) + '</span><strong>' + label + '</strong></summary>' +
+      '<p>该模型内：' + breakdown + '</p></details><div class="model-track" role="img" aria-label="' +
+      escapeText(model) + ' 占总调用 ' + label + '，' + breakdown + '"><div style="width:' + percent + '%">' +
+      parts + '</div></div></li>';
   }).join("");
   const money = Number.isFinite(usage?.api_value_usd) ? dollars.format(usage.api_value_usd) : "—";
   const coverage = Number.isFinite(usage?.api_priced_tokens) && usage.tokens > 0 ?
@@ -368,8 +377,9 @@ function renderUsage(usage) {
   document.querySelector("#usage-values").innerHTML =
     '<dl class="usage-stat"><div class="usage-lead"><dt>总 Token</dt><dd>' + number(usage?.tokens) + '</dd></div>' +
     '<div class="usage-secondary"><dt>总调用</dt><dd>' + number(usage?.calls) + '</dd></div>' +
-    '<div class="usage-detail"><dt title="以 OpenAI 标准 API 费率估算，缓存写入采用 30 分钟单价">API 等价值</dt><dd>' +
-    money + '<small>' + coverage + '</small></dd></div></dl>' +
+    '<div class="usage-detail"><dt title="按模型、上下文和速度档计价；缺少档位按 Standard，缓存写入按 30 分钟">API 等价值</dt><dd>' +
+    money + '<small>' + coverage + (Number.isFinite(usage?.api_speed_usd) ?
+      '<br>含加速 ' + dollars.format(usage.api_speed_usd) : '') + '</small></dd></div></dl>' +
     '<dl class="usage-stat"><div class="usage-lead"><dt>累计平均 TPS</dt><dd>' + number(usage?.tps) + '</dd></div>' +
     '<div class="usage-secondary"><dt>实时最高 TPS</dt><dd' + (hasPeak ? '' : ' class="no-sample"') + '>' +
     (hasPeak ? number(usage.peak_tps) : '暂无样本') + '</dd></div>' +
@@ -378,7 +388,9 @@ function renderUsage(usage) {
     '<section class="peak-chart" aria-label="近期 TPS 峰值"></section>' +
     '<section class="usage-models" aria-labelledby="usage-models-heading"><header><h3 id="usage-models-heading">模型调用占比</h3>' +
     '<span>前 3 名</span></header>' +
-    (models ? '<ol>' + models + '</ol>' : '<p class="hint">等待模型分布上报</p>') + '</section>';
+    (models ? '<ol>' + models + '</ol><div class="speed-legend">' +
+      Object.entries(speedNames).map(([tier, name]) => '<span><i data-speed="' + tier + '"></i>' + name + '</span>').join("") +
+      '</div>' : '<p class="hint">等待模型分布上报</p>') + '</section>';
   renderPeakChart(document.querySelector(".peak-chart"), usage?.peak_history, selection, refocus);
 }
 
@@ -388,14 +400,24 @@ function renderQuotaUsage(sample) {
   const heading = '<header><h2>Codex 剩余额度</h2><small>' + (sample ?
     (stale ? '上报暂缓 · ' : '') + '采样 ' + usageClock.format(new Date(sample.sampled * 1000)) + '（北京时间）' :
     '等待采样') + '</small></header>';
-  const rows = (sample?.windows || []).map(({minutes, used, reset}) => {
+  const rows = (sample?.windows || []).map(({minutes, used, reset, forecast, exhausts_at, trend_seconds}) => {
     const label = minutes === 10080 ? '周额度' : minutes % 60 === 0 ? minutes / 60 + ' 小时额度' : minutes + ' 分钟额度';
     const expired = Number.isFinite(reset) && reset <= now;
     const remaining = Math.max(0, Math.min(100, 100 - used));
-    return '<div class="quota-window"><span>' + label + '</span><b>' +
-      (expired ? '等待新周期采样' : remaining + '%') + '</b>' +
-      (expired ? '' : '<progress max="100" value="' + remaining + '" aria-label="' + label + '剩余"></progress>') +
-      (Number.isFinite(reset) ? '<small>' + clock.format(new Date(reset * 1000)) + ' 重置（北京时间）</small>' : '') + '</div>';
+    let estimate = '等待更多采样';
+    if (stale || expired) estimate = '等待最新采样';
+    else if (remaining === 0) estimate = '额度已耗尽';
+    else if (forecast === 'before_reset') estimate = exhausts_at > now ? clock.format(new Date(exhausts_at * 1000)) : '接近耗尽，待采样';
+    else if (forecast === 'after_reset') estimate = '预计重置前仍有余量';
+    else if (forecast === 'idle') estimate = '近期无可测消耗';
+    return '<div class="quota-window"><div class="quota-balance"><span>' + label + '</span><b>' +
+      (expired ? '等待新周期采样' : remaining + '%') + '</b></div><div class="quota-gauge">' +
+      (expired ? '' : '<progress max="100" value="' + remaining + '" data-low="' + (remaining <= 20) +
+      '" aria-label="' + label + '剩余"></progress>') + '</div><dl class="quota-timing"><div><dt>预计耗尽</dt><dd>' +
+      estimate + '</dd></div>' + (Number.isFinite(reset) ? '<div><dt>额度重置</dt><dd>' +
+      clock.format(new Date(reset * 1000)) + '</dd></div>' : '') + '</dl>' +
+      (trend_seconds && !stale && !expired ? '<small>按最近 ' + Math.round(trend_seconds / 60) +
+      ' 分钟平均消耗估算 · 北京时间</small>' : '') + '</div>';
   });
   document.querySelector("#quota-usage").innerHTML = heading + rows.join("");
 }
