@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .client import DEFAULT_ACCESS, json_post, settings
 
@@ -22,9 +23,16 @@ def codex_executable():
     return max(candidates, key=lambda path: path.stat().st_mtime)
 
 
-def read_limits():
+def read_limits(proxy=None):
+    env = None
+    if proxy:
+        url = urlsplit(proxy)
+        if (url.scheme not in ("http", "https") or url.hostname not in ("localhost", "127.0.0.1", "::1")
+                or url.username or url.password or url.query or url.fragment or url.path not in ("", "/")):
+            raise ValueError("Expected the user's local HTTP proxy")
+        env = {**os.environ, "HTTPS_PROXY": proxy, "HTTP_PROXY": proxy}
     with subprocess.Popen([codex_executable(), "app-server", "--stdio"], stdin=subprocess.PIPE,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
         timeout = threading.Timer(40, process.kill)
         timeout.start()
@@ -73,8 +81,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--access-file", type=Path, default=DEFAULT_ACCESS)
     parser.add_argument("--url")
-    base, token = settings(parser.parse_args())
-    windows = quota_windows(read_limits())
+    parser.add_argument("--codex-proxy", help="Local HTTP proxy used by the Codex account connection")
+    args = parser.parse_args()
+    base, token = settings(args)
+    windows = quota_windows(read_limits(args.codex_proxy))
     json_post(base, token, "quota/usage", {"sampled": int(time.time()), "windows": windows})
 
 
