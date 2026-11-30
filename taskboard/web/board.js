@@ -296,22 +296,23 @@ function renderUsage(usage) {
   const models = (usage?.top_models || []).map(({model, percent}) => {
     const label = percent < 0.1 ? "&lt;0.1%" : percent.toFixed(1) + "%";
     return '<li><div><span title="' + escapeText(model) + '">' + escapeText(model) + '</span><strong>' +
-      label + '</strong></div><meter min="0" max="100" value="' + percent + '" aria-label="' +
+      label + '</strong></div><meter min="0" max="100" value="' + percent + '" aria-valuetext="' + label + '" aria-label="' +
       escapeText(model) + ' 调用占比"></meter></li>';
   }).join("");
   const money = Number.isFinite(usage?.api_value_usd) ? dollars.format(usage.api_value_usd) : "—";
-  const coverage = usage?.api_priced_tokens && usage.tokens ?
-    ' · 覆盖 ' + (100 * usage.api_priced_tokens / usage.tokens).toFixed(1) + '% Token' : '';
+  const coverage = Number.isFinite(usage?.api_priced_tokens) && usage.tokens > 0 ?
+    '覆盖 ' + (100 * usage.api_priced_tokens / usage.tokens).toFixed(1) + '% Token' : '暂无计价样本';
+  const hasPeak = Number.isFinite(usage?.peak_tps);
   document.querySelector("#usage-values").innerHTML =
-    '<dl class="metric usage-totals"><div><dt>总 Token</dt><dd>' + number(usage?.tokens) +
-    '</dd></div><div><dt>总调用</dt><dd>' + number(usage?.calls) + '</dd></div>' +
-    '<div class="usage-value"><dt>API 等价值</dt><dd>' + money + '</dd></div>' +
-    '<div><dt title="以 OpenAI 标准费率估算，缓存写入采用 30 分钟单价">标准价估算' + coverage + '</dt></div></dl>' +
-    '<div class="metric usage-tps"><span>累计平均 TPS</span><strong>' + number(usage?.tps) +
-    '</strong><small>可信区间输出 Token / 秒</small>' +
-    '<div class="usage-peak"><span>实时最高 TPS</span><b>' +
-    (Number.isFinite(usage?.peak_tps) ? number(usage.peak_tps) : '暂无样本') +
-    '</b></div><small>最近 ' + (usage?.peak_window_seconds || 60) + ' 秒 · 所有设备</small></div>' +
+    '<dl class="usage-stat"><div class="usage-lead"><dt>总 Token</dt><dd>' + number(usage?.tokens) + '</dd></div>' +
+    '<div class="usage-secondary"><dt>总调用</dt><dd>' + number(usage?.calls) + '</dd></div>' +
+    '<div class="usage-detail"><dt title="以 OpenAI 标准 API 费率估算，缓存写入采用 30 分钟单价">API 等价值</dt><dd>' +
+    money + '<small>' + coverage + '</small></dd></div></dl>' +
+    '<dl class="usage-stat"><div class="usage-lead"><dt>累计平均 TPS</dt><dd>' + number(usage?.tps) + '</dd></div>' +
+    '<div class="usage-secondary"><dt>实时最高 TPS</dt><dd' + (hasPeak ? '' : ' class="no-sample"') + '>' +
+    (hasPeak ? number(usage.peak_tps) : '暂无样本') + '</dd></div>' +
+    '<div class="usage-detail"><dt>峰值窗口</dt><dd>最近 ' + (usage?.peak_window_seconds || 60) +
+    ' 秒<small title="按可信输出区间计算，排除工具等待">所有设备 · 输出 Token/秒</small></dd></div></dl>' +
     '<section class="usage-models" aria-labelledby="usage-models-heading"><header><h3 id="usage-models-heading">模型调用占比</h3>' +
     '<span>前 3 名</span></header>' +
     (models ? '<ol>' + models + '</ol>' : '<p class="hint">等待模型分布上报</p>') + '</section>';
@@ -321,15 +322,22 @@ function renderOverview(data, owner) {
   const title = document.querySelector("#dashboard-title");
   const quota = data.quota;
   const exhausted = isQuotaExhausted(quota);
+  const cards = Number.isInteger(quota?.reset_cards) ? quota.reset_cards + " 张" : "—";
+  const expiresAt = quota?.subscription_expires_at;
+  const tier = quota?.plan_tier ? escapeText(quota.plan_tier) : "—";
+  const expiryHint = escapeText(formatExpiryFull(expiresAt) || "尚未登记");
+  const subscription = document.querySelector("#subscription-summary");
+  subscription.hidden = exhausted;
+  subscription.innerHTML = exhausted ? "" :
+    '<div><dt>当前订阅</dt><dd>' + tier + '</dd></div><div><dt>剩余重置卡</dt><dd>' + cards + '</dd></div>' +
+    '<div title="看板登记到期时间 · ' + expiryHint + '"><dt>订阅剩余时间</dt>' +
+    '<dd id="quota-countdown" class="quota-countdown">' + escapeText(formatCountdown(expiresAt)) + '</dd></div>';
   if (title) title.textContent = exhausted ? "额度暂时耗尽" : (owner ? "调度看板" : "任务看板");
   if (exhausted) {
-    const cards = Number.isInteger(quota.reset_cards) ? quota.reset_cards + " 张" : "—";
-    const expiresAt = quota.subscription_expires_at;
-    const tier = quota.plan_tier ? escapeText(quota.plan_tier) : "—";
     document.querySelector("#metrics").innerHTML =
       '<div class="metric quota-metric"><span>剩余重置卡</span><strong>' + escapeText(cards) +
       '</strong><small>可重置限额</small></div>' +
-      '<div class="metric quota-metric"><span>距离订阅到期</span><strong id="quota-countdown" class="quota-countdown">' +
+      '<div class="metric quota-metric" title="看板登记到期时间 · ' + expiryHint + '"><span>订阅剩余时间</span><strong id="quota-countdown" class="quota-countdown">' +
       escapeText(formatCountdown(expiresAt)) + '</strong></div>' +
       '<div class="metric quota-metric"><span>当前订阅档位</span><strong>' + tier +
       '</strong><small>周额度暂已触顶</small></div>';
@@ -546,7 +554,8 @@ async function showDashboard(owner) {
   main.classList.add("dashboard-page");
   main.innerHTML = '<div class="dashboard"><header class="dash-hero"><div class="dash-heading"><h1 id="dashboard-title">' +
     (owner ? "调度看板" : "任务看板") + '</h1><p id="dashboard-status" class="sync-status">' +
-    '正在同步…</p></div><div id="metrics" class="overview-metrics"></div></header>' +
+    '正在同步…</p></div><div id="metrics" class="overview-metrics"></div>' +
+    '<dl id="subscription-summary" aria-label="订阅信息" hidden></dl></header>' +
     '<nav class="dash-links" aria-label="看板区块"><a href="#task-board">任务进度</a><a href="#usage">Codex 用量</a>' +
     '<a href="#devices">算力设备</a>' + (owner ? '<a href="#machine-entry">录入设备</a>' : '') + '</nav>' +
     '<div class="dash-layout"><section class="dash-section" id="task-board" aria-labelledby="tasks-heading">' +
@@ -581,8 +590,8 @@ async function showDashboard(owner) {
   let lastError = "";
   function updateCountdown() {
     const countdown = document.querySelector("#quota-countdown");
-    if (countdown && isQuotaExhausted()) {
-      const next = formatCountdown(currentQuota.subscription_expires_at);
+    if (countdown) {
+      const next = formatCountdown(currentQuota?.subscription_expires_at);
       if (countdown.textContent !== next) countdown.textContent = next;
     }
     if (refreshing) return;
