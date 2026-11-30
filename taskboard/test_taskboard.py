@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from taskboard.client import register, schedule
 from taskboard.codex_activity import active_agents
-from taskboard.codex_usage import UsageMeter, session_fingerprint
+from taskboard.codex_usage import UsageMeter, api_nanos, session_fingerprint
 from taskboard.server import Board, Handler
 from taskboard.worker import expand_zip
 
@@ -417,6 +417,50 @@ class TaskBoardTest(unittest.TestCase):
         total = self.request("dashboard")["codex_usage"]
         self.assertEqual((total["tokens"], total["calls"], total["since"]), (150, 5, 1700000000))
 
+    def test_quota_status_api_permissions_and_client(self):
+        agent = self.board.token("agent")
+        invite = self.board.token("invite")
+        initial = self.request("quota")
+        self.assertEqual(initial["state"], "normal")
+        self.assertEqual(initial["reset_cards"], 0)
+        self.assertEqual(self.request("dashboard")["quota"], initial)
+
+        # Unauthenticated and invite cannot mutate quota
+        self.request("quota", None, {"state": "exhausted"}, status=401)
+        self.request("quota", invite, {"state": "exhausted"}, status=403)
+        # Invalid payloads rejected
+        self.request("quota", agent, {}, status=400)
+        self.request("quota", agent, {"state": "broken"}, status=400)
+        self.request("quota", agent, {"reset_cards": -1}, status=400)
+        self.request("quota", agent, {"subscription_expires_at": "2026-11-30 23:45:31"}, status=400)
+        self.request("quota", agent, {"unknown_field": 1}, status=400)
+
+        # External agent updates quota via API & CLI
+        updated = self.request("quota", agent, {
+            "state": "exhausted",
+            "reset_cards": 1,
+            "plan_tier": "Pro 20x",
+            "subscription_expires_at": "2026-11-30T23:45:31+08:00",
+        })
+        self.assertEqual(updated["state"], "exhausted")
+        self.assertEqual(updated["reset_cards"], 1)
+        self.assertEqual(updated["plan_tier"], "Pro 20x")
+        self.assertEqual(updated["subscription_expires_at"], 1796053531.0)
+        self.assertEqual(self.request("dashboard")["quota"]["state"], "exhausted")
+        self.assertEqual(self.request("scheduler", agent)["quota"]["plan_tier"], "Pro 20x")
+        task_id = self.request("tasks", agent, {"title": "Quota check", "body": "Body"}, status=201)["id"]
+        self.assertEqual(self.request("progress/" + task_id)["quota"]["reset_cards"], 1)
+
+        # Partial update preserves other fields and client helper works
+        url = f"http://127.0.0.1:{self.port}/tasks"
+        with patch.dict(os.environ, {"TASKBOARD_AGENT_TOKEN": agent}):
+            res = schedule(SimpleNamespace(url=url, access_file=Path("unused"), command="quota",
+                                           state="normal", reset_cards=None, plan_tier=None,
+                                           expires=None, clear_expires=False, message=None))
+        self.assertEqual(res["state"], "normal")
+        self.assertEqual(res["plan_tier"], "Pro 20x")
+        self.assertEqual(res["reset_cards"], 1)
+
 
 class CodexActivityTest(unittest.TestCase):
     def test_main_and_nested_children_count_once_and_stale_turns_do_not_count(self):
@@ -494,6 +538,24 @@ class CodexUsageTest(unittest.TestCase):
             "since": self.since, "tokens": 830, "calls": 6, "top_model": "gpt-example", "tps": 4.75,
             "models": [{"model": "gpt-example", "calls": 5}, {"model": "other-model", "calls": 1}],
         })
+
+    def test_api_value_rates_and_legacy_receipt_replay(self):
+        usage = {"input_tokens": 1000, "cached_input_tokens": 800, "cache_write_input_tokens": 100,
+                 "output_tokens": 10, "total_tokens": 1010}
+        self.assertEqual(api_nanos("gpt-6.2-astra", usage, 1010), 2_520_000)
+        self.assertEqual(api_nanos("gpt-6.2-sol", {"input_tokens": 272001, "cached_input_tokens": 272000,
+                                                 "output_tokens": 1}, 272002), 54_419_000)
+        self.assertIsNone(api_nanos("codex-auto-review", usage, 1010))
+        self.rollout("priced", [self.record(0, "turn_context", turn_id="t1", model="gpt-6.2-astra"),
+                               self.record(1, "token_usage_record", response_id="priced-1", usage=usage)])
+        meter = UsageMeter(self.home, self.ledger, self.since)
+        self.assertEqual(meter.refresh()["api_value_nanos"], 2_520_000)
+        with closing(sqlite3.connect(self.ledger)) as db, db:
+            for table in ("api_replays", "api_receipts", "api_totals"):
+                db.execute(f"DELETE FROM {table}")
+        sample = UsageMeter(self.home, self.ledger, self.since).refresh()
+        self.assertEqual((sample["calls"], sample["tokens"], sample["api_priced_tokens"], sample["api_value_nanos"]),
+                         (1, 1010, 1010, 2_520_000))
 
     def test_checkpoint_duplicate_receipts_and_missing_tool_output(self):
         context = self.record(0, "turn_context", turn_id="t1", model="gpt-example")

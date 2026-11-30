@@ -5,6 +5,7 @@ const refreshInterval = 20_000;
 const main = document.querySelector("#main");
 const nav = document.querySelector("#nav");
 const toast = document.querySelector("#toast");
+const quotaBanner = document.querySelector("#quota-banner");
 const page = location.pathname.slice(base.length).replace(/\/$/, "");
 const siteTitle = document.title;
 const taskId = page.match(/^(?:t|manage)\/([a-f0-9]{32})$/)?.[1];
@@ -18,6 +19,8 @@ const storage = {
 let token = publicTask ? "" : incoming || (manage ? storage.get("owner") :
   storage.get("submit") || storage.get("invite") || storage.get("agent") || storage.get("owner")) || "";
 let current;
+let currentQuota = null;
+let bannerSignature = "";
 let toastTimer;
 if (incoming) history.replaceState(null, "", location.pathname + location.search);
 
@@ -36,17 +39,82 @@ const usageClock = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit",
   second: "2-digit", hour12: false,
 });
+const quotaFullClock = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 2 });
 const exact = new Intl.NumberFormat("zh-CN");
+const dollars = new Intl.NumberFormat("en-US", {style: "currency", currency: "USD"});
 const escapeText = (value = "") => String(value).replace(/[&<>"']/g, char =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const date = (seconds) => clock.format(new Date(seconds * 1000));
 const byteLabel = (size) => size < 1024 ? size + " B" :
   size < 1048576 ? (size / 1024).toFixed(1) + " KiB" : (size / 1048576).toFixed(1) + " MiB";
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const isQuotaExhausted = (quota = currentQuota) => quota?.state === "exhausted";
+
+function stateMeta(state) {
+  if (state === "working" && isQuotaExhausted()) return ["⊘", "阻断"];
+  return states[state] || states.unknown;
+}
+
+function formatExpiryFull(seconds) {
+  return Number.isFinite(seconds) ? quotaFullClock.format(new Date(seconds * 1000)) + " GMT+8" : "";
+}
+
+function formatExpiryShort(seconds) {
+  return Number.isFinite(seconds) ? usageClock.format(new Date(seconds * 1000)) + " (GMT+8)" : "";
+}
+
+function formatCountdown(seconds, nowMs = Date.now()) {
+  if (!Number.isFinite(seconds)) return "—";
+  const remaining = Math.floor(seconds - nowMs / 1000);
+  if (remaining <= 0) return "已到期";
+  const days = Math.floor(remaining / 86400);
+  const hours = String(Math.floor((remaining % 86400) / 3600)).padStart(2, "0");
+  const minutes = String(Math.floor((remaining % 3600) / 60)).padStart(2, "0");
+  const secs = String(remaining % 60).padStart(2, "0");
+  return (days > 0 ? days + "天 " : "") + hours + ":" + minutes + ":" + secs;
+}
+
+function defaultBannerMessage(quota) {
+  const resetAt = formatExpiryFull(quota?.subscription_expires_at);
+  return resetAt
+    ? "[codex-cli :: ERROR 429 usage_limit_reached] You have hit the weekly usage limit, it will reset at " +
+      resetAt + ". Apply a reset card or wait for subscription renewal to resume execution."
+    : "[codex-cli :: ERROR 429 usage_limit_reached] You have hit the weekly usage limit, it will reset at the end of your billing window. Apply a reset card or upgrade your plan to continue.";
+}
+
+function applyQuota(quota) {
+  currentQuota = quota || null;
+  const exhausted = isQuotaExhausted(currentQuota);
+  if (exhausted) document.documentElement.dataset.theme = "exhausted";
+  else delete document.documentElement.dataset.theme;
+  if (!quotaBanner) return;
+  const message = exhausted ? (currentQuota.banner_message || defaultBannerMessage(currentQuota)) : "";
+  const signature = exhausted ? "1|" + message : "0";
+  if (signature === bannerSignature) return;
+  bannerSignature = signature;
+  quotaBanner.hidden = !exhausted;
+  if (!exhausted) {
+    quotaBanner.innerHTML = "";
+    return;
+  }
+  const safe = escapeText(message);
+  const chunk = '<span>' + safe + '</span><span class="quota-marquee-sep quota-marquee-extra" aria-hidden="true">///</span>' +
+    '<span class="quota-marquee-extra" aria-hidden="true">' + safe + '</span>' +
+    '<span class="quota-marquee-sep quota-marquee-extra" aria-hidden="true">///</span>';
+  quotaBanner.innerHTML = '<div class="quota-banner-inner">' +
+    '<span class="quota-banner-tag"><i aria-hidden="true"></i>LIMIT 429</span>' +
+    '<div class="quota-marquee"><div class="quota-marquee-track">' +
+    '<div class="quota-marquee-segment">' + chunk + '</div>' +
+    '<div class="quota-marquee-segment" aria-hidden="true">' + chunk + '</div>' +
+    '</div></div></div>';
+}
 
 function badge(state) {
-  const label = states[state] || states.unknown;
+  const label = stateMeta(state);
   return '<span class="badge ' + escapeText(state) + '"><span aria-hidden="true">' + label[0] + "</span>" + label[1] + "</span>";
 }
 
@@ -173,6 +241,7 @@ function action(form, onSubmit) {
 }
 
 function showNew(owner) {
+  json("quota").then(applyQuota).catch(() => {});
   main.innerHTML = '<section class="narrow"><div class="heading"><div><h1>提交任务</h1>' +
     '<p class="muted">写一段说明、贴 GitHub 链接或上传任务包，任选一种就能提交。</p></div></div>' +
     '<form id="create" class="card"><label>标题 <span class="hint">可选，显示在公开进度页</span>' +
@@ -230,9 +299,14 @@ function renderUsage(usage) {
       label + '</strong></div><meter min="0" max="100" value="' + percent + '" aria-label="' +
       escapeText(model) + ' 调用占比"></meter></li>';
   }).join("");
+  const money = Number.isFinite(usage?.api_value_usd) ? dollars.format(usage.api_value_usd) : "—";
+  const coverage = usage?.api_priced_tokens && usage.tokens ?
+    ' · 覆盖 ' + (100 * usage.api_priced_tokens / usage.tokens).toFixed(1) + '% Token' : '';
   document.querySelector("#usage-values").innerHTML =
     '<dl class="metric usage-totals"><div><dt>总 Token</dt><dd>' + number(usage?.tokens) +
-    '</dd></div><div><dt>总调用</dt><dd>' + number(usage?.calls) + '</dd></div></dl>' +
+    '</dd></div><div><dt>总调用</dt><dd>' + number(usage?.calls) + '</dd></div>' +
+    '<div class="usage-value"><dt>API 等价值</dt><dd>' + money + '</dd></div>' +
+    '<div><dt title="以 OpenAI 标准费率估算，缓存写入采用 30 分钟单价">标准价估算' + coverage + '</dt></div></dl>' +
     '<div class="metric usage-tps"><span>累计平均 TPS</span><strong>' + number(usage?.tps) +
     '</strong><small>可信区间输出 Token / 秒</small></div>' +
     '<section class="usage-models" aria-labelledby="usage-models-heading"><header><h3 id="usage-models-heading">模型调用占比</h3>' +
@@ -240,7 +314,25 @@ function renderUsage(usage) {
     (models ? '<ol>' + models + '</ol>' : '<p class="hint">等待模型分布上报</p>') + '</section>';
 }
 
-function renderOverview(data) {
+function renderOverview(data, owner) {
+  const title = document.querySelector("#dashboard-title");
+  const quota = data.quota;
+  const exhausted = isQuotaExhausted(quota);
+  if (title) title.textContent = exhausted ? "额度暂时耗尽" : (owner ? "调度看板" : "任务看板");
+  if (exhausted) {
+    const cards = Number.isInteger(quota.reset_cards) ? quota.reset_cards + " 张" : "—";
+    const expiresAt = quota.subscription_expires_at;
+    const expiryHint = Number.isFinite(expiresAt) ? "到期 " + formatExpiryShort(expiresAt) : "未设置到期时间";
+    const tier = quota.plan_tier ? escapeText(quota.plan_tier) : "—";
+    document.querySelector("#metrics").innerHTML =
+      '<div class="metric quota-metric"><span>剩余重置卡</span><strong>' + escapeText(cards) +
+      '</strong><small>手动维护 · 可重置限额</small></div>' +
+      '<div class="metric quota-metric"><span>距离订阅到期</span><strong id="quota-countdown" class="quota-countdown">' +
+      escapeText(formatCountdown(expiresAt)) + '</strong><small>' + escapeText(expiryHint) + '</small></div>' +
+      '<div class="metric quota-metric"><span>当前订阅档位</span><strong>' + tier +
+      '</strong><small>手动维护 · 周额度暂已触顶</small></div>';
+    return;
+  }
   const online = data.machines.filter(machine => onlineStates.has(machine.state)).length;
   const working = data.tasks.filter(task => task.state === "working").length;
   const busy = data.machines.filter(machine => machine.job_active).length;
@@ -362,7 +454,19 @@ function setupTaskLanes(owner) {
     }
   }, 50);
 
-  return (tasks, machines) => {
+  let workingBlocked = null;
+  return (tasks, machines, exhausted = false) => {
+    if (workingBlocked !== exhausted) {
+      workingBlocked = exhausted;
+      const workingLane = lanes.find(lane => lane.state === "working");
+      if (workingLane) {
+        const [icon, label] = exhausted ? ["⊘", "阻断"] : states.working;
+        workingLane.element.querySelector("#lane-working").innerHTML = '<span aria-hidden="true">' + icon + '</span>' + label;
+        const buttons = workingLane.element.querySelectorAll(".lane-controls button");
+        if (buttons[0]) buttons[0].setAttribute("aria-label", label + "向左滚动");
+        if (buttons[1]) buttons[1].setAttribute("aria-label", label + "向右滚动");
+      }
+    }
     const byId = new Map(machines.map(machine => [machine.id, machine.label]));
     const active = board.contains(document.activeElement) ? document.activeElement : null;
     const taskLink = active?.closest(".work-card")?.getAttribute("href");
@@ -438,7 +542,7 @@ function dashboardStatus(text, state, detail = "") {
 
 async function showDashboard(owner) {
   main.classList.add("dashboard-page");
-  main.innerHTML = '<div class="dashboard"><header class="dash-hero"><div class="dash-heading"><h1>' +
+  main.innerHTML = '<div class="dashboard"><header class="dash-hero"><div class="dash-heading"><h1 id="dashboard-title">' +
     (owner ? "调度看板" : "任务看板") + '</h1><p id="dashboard-status" class="sync-status">' +
     '正在同步…</p></div><div id="metrics" class="overview-metrics"></div></header>' +
     '<nav class="dash-links" aria-label="看板区块"><a href="#task-board">任务进度</a><a href="#usage">Codex 用量</a>' +
@@ -474,6 +578,11 @@ async function showDashboard(owner) {
   let refreshTimer;
   let lastError = "";
   function updateCountdown() {
+    const countdown = document.querySelector("#quota-countdown");
+    if (countdown && isQuotaExhausted()) {
+      const next = formatCountdown(currentQuota.subscription_expires_at);
+      if (countdown.textContent !== next) countdown.textContent = next;
+    }
     if (refreshing) return;
     const seconds = Math.max(0, Math.ceil((nextUpdateAt - Date.now()) / 1000));
     const label = lastError ? "更新失败 · " + seconds + " 秒后重试" : "下次更新 " + seconds + " 秒";
@@ -486,12 +595,14 @@ async function showDashboard(owner) {
     dashboardStatus("正在更新…", "loading");
     try {
       const data = await json(owner ? "scheduler" : "dashboard");
-      if (changed("overview", [data.tasks.map(task => task.state),
+      applyQuota(data.quota);
+      const exhausted = isQuotaExhausted(data.quota);
+      if (changed("overview", [data.quota ?? null, data.tasks.map(task => task.state),
         data.machines.map(machine => [machine.state, machine.job_active]), data.working_agents,
-        data.codex_active_agents, data.codex_active_main, data.codex_active_subagents])) renderOverview(data);
+        data.codex_active_agents, data.codex_active_main, data.codex_active_subagents])) renderOverview(data, owner);
       if (changed("usage", data.codex_usage ?? null)) renderUsage(data.codex_usage);
       const labels = owner ? data.machines.map(machine => [machine.id, machine.label]) : [];
-      if (changed("tasks", [data.tasks, labels])) renderTaskLanes(data.tasks, data.machines);
+      if (changed("tasks", [exhausted, data.tasks, labels])) renderTaskLanes(data.tasks, data.machines, exhausted);
       const assigned = owner ? data.tasks.map(task => [task.id, task.machine_id, task.title]) : [];
       if (changed("machines", [data.machines, assigned])) renderMachineCards(data.machines, data.tasks, owner);
       if (owner && changed("candidates", data.candidates)) {
@@ -553,6 +664,7 @@ async function download(button) {
 
 function drawProgress(task) {
   current = task;
+  if ("quota" in task) applyQuota(task.quota);
   document.title = task.title + " · " + siteTitle;
   document.querySelector("h1").textContent = task.title;
   document.querySelector("#task-meta").innerHTML = badge(task.state) +
@@ -853,8 +965,13 @@ async function showAllTasks(owner) {
   async function refresh() {
     try {
       const data = await json(owner ? "scheduler" : "dashboard");
-      const signature = JSON.stringify(data.tasks);
-      if (signature !== last || loadError) {
+      const wasExhausted = isQuotaExhausted();
+      applyQuota(data.quota);
+      const exhausted = isQuotaExhausted(data.quota);
+      const workingOption = status.querySelector('option[value="working"]');
+      if (workingOption) workingOption.textContent = exhausted ? "阻断" : states.working[1];
+      const signature = JSON.stringify([exhausted, data.tasks]);
+      if (signature !== last || loadError || wasExhausted !== exhausted) {
         tasks = data.tasks;
         loadError = false;
         last = signature;

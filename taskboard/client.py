@@ -138,6 +138,21 @@ def schedule(args):
         return request(base, token, "scheduler")
     if args.command == "heartbeat":
         return json_post(base, token, "agents/heartbeat", {"agent": args.agent, "active": not args.stop})
+    if args.command == "quota":
+        payload = {}
+        if args.state is not None:
+            payload["state"] = args.state
+        if args.reset_cards is not None:
+            payload["reset_cards"] = args.reset_cards
+        if args.plan_tier is not None:
+            payload["plan_tier"] = args.plan_tier
+        if args.clear_expires:
+            payload["subscription_expires_at"] = None
+        elif args.expires is not None:
+            payload["subscription_expires_at"] = args.expires
+        if args.message is not None:
+            payload["banner_message"] = args.message
+        return json_post(base, token, "quota", payload) if payload else request(base, token, "quota")
     ident = task_key(args.task)
     task = "tasks/" + ident
     if args.command == "steps":
@@ -189,6 +204,14 @@ def main():
     heartbeat = sub.add_parser("heartbeat", help="Report a working Agent identity")
     heartbeat.add_argument("agent")
     heartbeat.add_argument("--stop", action="store_true", help="Stop reporting work for this identity")
+    quota = sub.add_parser("quota", help="Read or update the board quota exhaustion banner and metadata")
+    quota.add_argument("--state", choices=("normal", "exhausted"), help="Board quota state")
+    quota.add_argument("--reset-cards", type=int, help="Remaining reset card count")
+    quota.add_argument("--plan-tier", help="Current subscription tier label")
+    expires = quota.add_mutually_exclusive_group()
+    expires.add_argument("--expires", help="Subscription expiry timestamp (ISO-8601 with timezone, e.g. 2026-11-30T23:45:31+08:00)")
+    expires.add_argument("--clear-expires", action="store_true", help="Clear the subscription expiry timestamp")
+    quota.add_argument("--message", help="Custom console banner message (empty string uses default)")
     args = parser.parse_args()
     try:
         print(json.dumps(register(args) if args.command == "register" else schedule(args)))

@@ -13,6 +13,7 @@ import threading
 import time
 from collections import Counter
 from contextlib import closing, contextmanager
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -38,6 +39,8 @@ WORKER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 AGENT_WINDOW = 120
 CODEX_REPORT_WINDOW = 45
 STEP_STATES = {"pending", "active", "done"}
+QUOTA_STATES = {"normal", "exhausted"}
+QUOTA_FIELDS = {"state", "reset_cards", "plan_tier", "subscription_expires_at", "banner_message"}
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS machines (
     id TEXT PRIMARY KEY, label TEXT NOT NULL, worker_name TEXT NOT NULL UNIQUE,
@@ -80,6 +83,11 @@ CREATE TABLE IF NOT EXISTS counted_task_receipts (
 CREATE TABLE IF NOT EXISTS task_session_usage (
     task_id TEXT NOT NULL REFERENCES tasks(id), session TEXT NOT NULL, first_seen REAL NOT NULL,
     tokens INTEGER NOT NULL, calls INTEGER NOT NULL, PRIMARY KEY(task_id,session)
+);
+CREATE TABLE IF NOT EXISTS quota_status (
+    id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL DEFAULT 'normal',
+    reset_cards INTEGER NOT NULL DEFAULT 0, plan_tier TEXT NOT NULL DEFAULT '',
+    subscription_expires_at REAL, banner_message TEXT NOT NULL DEFAULT '', updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS files_for_task ON files(task_id, update_id, run_id);
 CREATE INDEX IF NOT EXISTS updates_for_task ON updates(task_id, id);
@@ -203,7 +211,14 @@ def codex_usage_info(value):
         counts.append({"model": name, "calls": count})
     if sum(item["calls"] for item in counts) > calls:
         raise Problem(400, "模型调用次数超过总量")
-    return {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps, "models": counts}
+    result = {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps, "models": counts}
+    if "api_value_nanos" in value or "api_priced_tokens" in value:
+        nanos, priced = (value.get(key) for key in ("api_value_nanos", "api_priced_tokens"))
+        if (type(nanos) is not int or not 0 <= nanos <= 2**53 - 1
+                or type(priced) is not int or not 0 <= priced <= tokens or (nanos and not priced)):
+            raise Problem(400, "无效的 API 估值")
+        result.update(api_value_nanos=nanos, api_priced_tokens=priced)
+    return result
 
 
 def codex_task_receipts(value):
@@ -216,6 +231,35 @@ def codex_task_receipts(value):
                 type(row[3]) is not int or not 0 <= row[3] <= 2**53 - 1):
             raise Problem(400, "无效的任务用量回执")
     return value
+
+
+def parse_expiry(value):
+    if value is None or value == "":
+        return None
+    if type(value) in (int, float):
+        if 0 < value <= 253402300799:
+            return float(value)
+        raise Problem(400, "订阅到期时间超出有效范围")
+    if isinstance(value, str):
+        text = value.strip()
+        if len(text) <= 64 and "\x00" not in text:
+            try:
+                parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.tzinfo is not None:
+                stamp = parsed.timestamp()
+                if 0 < stamp <= 253402300799:
+                    return stamp
+    raise Problem(400, "订阅到期时间无效，请提供 Unix 时间戳或带时区的 ISO 时间")
+
+
+def quota_view(row):
+    if row is None:
+        return {"state": "normal", "reset_cards": 0, "plan_tier": "",
+                "subscription_expires_at": None, "banner_message": "", "updated": None}
+    return {key: row[key] for key in
+            ("state", "reset_cards", "plan_tier", "subscription_expires_at", "banner_message", "updated")}
 
 
 class Board:
@@ -348,13 +392,15 @@ class Board:
             task = self.task(db, task_id)
             updates = self.progress_history(db, task_id)
             usage = self.task_usage(db, task_id)
+            quota = self.get_quota(db)
         latest = updates[0] if updates else None
         state = self.progress_state(task["state"])
         return {"title": task["public_title"] or "任务进度", "state": state,
                 "estimate": display_estimate(state, task["estimate"]),
                 "updated": max(latest["created"] if latest else task["created"], task["plan_updated"] or 0),
                 "steps": json.loads(task["public_steps"]), "plan_revision": task["plan_revision"],
-                "updates": updates, "share_url": self.progress_link(task_id), "codex_usage": usage}
+                "updates": updates, "share_url": self.progress_link(task_id), "codex_usage": usage,
+                "quota": quota}
 
     def detail(self, task_id):
         with self.db() as db:
@@ -372,8 +418,56 @@ class Board:
             task["codex_usage"] = self.task_usage(db, task_id)
             task["runs"] = [dict(row) for row in db.execute(
                 "SELECT * FROM runs WHERE task_id=? ORDER BY created DESC", (task_id,))]
+            task["quota"] = self.get_quota(db)
         task["share_url"] = self.progress_link(task_id)
         return task
+
+    def get_quota(self, db=None):
+        if db is not None:
+            return quota_view(db.execute("SELECT * FROM quota_status WHERE id=1").fetchone())
+        with self.db() as conn:
+            return quota_view(conn.execute("SELECT * FROM quota_status WHERE id=1").fetchone())
+
+    def set_quota(self, data):
+        if not data or not set(data).issubset(QUOTA_FIELDS):
+            raise Problem(400, "请提供有效的额度状态字段")
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = quota_view(db.execute("SELECT * FROM quota_status WHERE id=1").fetchone())
+            state = current["state"]
+            if "state" in data:
+                state = field(data, "state", 20)
+                if state not in QUOTA_STATES:
+                    raise Problem(400, "额度状态必须是 normal 或 exhausted")
+            reset_cards = current["reset_cards"]
+            if "reset_cards" in data:
+                cards = data["reset_cards"]
+                if type(cards) is not int or not 0 <= cards <= 9999:
+                    raise Problem(400, "剩余重置卡必须为 0 到 9999 的整数")
+                reset_cards = cards
+            plan_tier = current["plan_tier"]
+            if "plan_tier" in data:
+                plan_tier = field(data, "plan_tier", 64)
+                if "\n" in plan_tier or "\r" in plan_tier:
+                    raise Problem(400, "订阅档位不能包含换行")
+            expires_at = current["subscription_expires_at"]
+            if "subscription_expires_at" in data:
+                expires_at = parse_expiry(data["subscription_expires_at"])
+            banner_message = current["banner_message"]
+            if "banner_message" in data:
+                banner_message = field(data, "banner_message", 400)
+                if "\n" in banner_message or "\r" in banner_message:
+                    raise Problem(400, "横幅报错文本不能包含换行")
+            now = time.time()
+            db.execute("""INSERT INTO quota_status(id,state,reset_cards,plan_tier,subscription_expires_at,banner_message,updated)
+                          VALUES (1,?,?,?,?,?,?)
+                          ON CONFLICT(id) DO UPDATE SET state=excluded.state,reset_cards=excluded.reset_cards,
+                              plan_tier=excluded.plan_tier,subscription_expires_at=excluded.subscription_expires_at,
+                              banner_message=excluded.banner_message,updated=excluded.updated""",
+                       (state, reset_cards, plan_tier, expires_at, banner_message, now))
+            saved = quota_view(db.execute("SELECT * FROM quota_status WHERE id=1").fetchone())
+        self.notify()
+        return saved
 
     def upload(self, stream, size, name, scope):
         if (not name or name in (".", "..") or len(name) > 180 or "/" in name or "\\" in name
@@ -628,6 +722,7 @@ class Board:
         now = time.time()
         with self.db() as db:
             db.execute("BEGIN")
+            quota = self.get_quota(db)
             machines = self.machine_views(db, public)
             working_agents = db.execute("SELECT COUNT(*) FROM agent_activity WHERE seen>?",
                                         (now - AGENT_WINDOW,)).fetchone()[0]
@@ -667,7 +762,8 @@ class Board:
         children = sum(total[1] for total in reports) if reports else None
         result = {"machines": machines, "tasks": tasks, "working_agents": working_agents,
                   "codex_active_main": main, "codex_active_subagents": children,
-                  "codex_active_agents": main + children if reports else None, "codex_usage": None}
+                  "codex_active_agents": main + children if reports else None, "codex_usage": None,
+                  "quota": quota}
         if usage_rows:
             usage_row = usage_rows[0]
             totals = [json.loads(row["codex_usage"]) for row in usage_rows]
@@ -679,11 +775,14 @@ class Board:
                     model_counts[entry["model"]] += entry["calls"]
             top_models = [{"model": model, "percent": round(100 * count / calls, 3)}
                           for model, count in sorted(model_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:3]]
-            result["codex_usage"] = {**{key: value for key, value in totals[0].items() if key != "models"},
+            priced = [report for report in totals if report.get("api_priced_tokens", 0) > 0]
+            result["codex_usage"] = {**{key: totals[0][key] for key in ("top_model", "tps")},
                                      "label": usage_row["label"], "reporters": len(totals), "top_models": top_models,
                                      "since": min(usage["since"] for usage in totals),
                                      "tokens": sum(usage["tokens"] for usage in totals),
                                      "calls": calls,
+                                     "api_value_usd": round(sum(report["api_value_nanos"] for report in priced) / 1e9, 2) if priced else None,
+                                     "api_priced_tokens": sum(report["api_priced_tokens"] for report in priced),
                                      "sampled": sampled, "live": now - sampled < CODEX_REPORT_WINDOW}
         if owner:
             workers = self.workers or []
@@ -752,6 +851,10 @@ class Board:
                     elif (not usage["models"] and usage["since"] == previous["since"]
                           and usage["calls"] == previous["calls"]):
                         usage["models"] = previous.get("models", [])
+                    if (usage and usage["since"] == previous["since"] and
+                            previous.get("api_priced_tokens", 0) > usage.get("api_priced_tokens", 0)):
+                        for key in ("api_value_nanos", "api_priced_tokens"):
+                            usage[key] = previous[key]
             updated = db.execute("""UPDATE machines SET cpu=?,memory=?,disk=?,sampled=?,in_use=?,
                                       hardware=COALESCE(?,hardware),codex_active_main=?,codex_active_subagents=?,
                                       codex_usage=COALESCE(?,codex_usage),codex_usage_sampled=COALESCE(?,codex_usage_sampled)
@@ -1028,6 +1131,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, board.progress(path[2]))
         if get and path[1:] == ["dashboard"]:
             return self.reply(200, board.dashboard(public=True))
+        if get and path[1:] == ["quota"]:
+            return self.reply(200, board.get_quota())
         if not get and route == "telemetry" and len(path) == 3 and WORKER_NAME.fullmatch(path[2]):
             return self.reply(200, board.telemetry(path[2], token, self.data()))
         role = board.role(token)
@@ -1058,6 +1163,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"token": board.token("telemetry", machine["worker_name"])})
         if not get and path[1:] == ["agents", "heartbeat"] and scheduling:
             return self.reply(200, board.heartbeat(self.data()))
+        if not get and path[1:] == ["quota"] and scheduling:
+            return self.reply(200, board.set_quota(self.data()))
         if not get and path[1:] == ["uploads"] and role in SUBMIT_ROLES:
             return self.reply(201, board.upload(self.rfile, self.length(), qs.get("name", [""])[0], role))
         if path[1:] == ["tasks"]:

@@ -60,6 +60,7 @@ python -m taskboard.client bind TASK_ID build-linux
 python -m taskboard.client estimate TASK_ID 45
 python -m taskboard.client steps TASK_ID --file steps.json
 python -m taskboard.client heartbeat my-work-session
+python -m taskboard.client quota --state exhausted --reset-cards 1 --plan-tier "Pro 20x" --expires "2026-11-30T23:45:31+08:00"
 ~~~
 
 The steps file is an ordered JSON array, for example `[{"label":"Review inputs","state":"done"},{"label":"Run checks","state":"active"}]`. Step states are `pending`, `active` and `done`. Call `steps TASK_ID` to read the public plan.
@@ -80,6 +81,8 @@ Use `https://folio-protocol.arcol.site/tasks/api` as the base. Send `Authorizati
 | `POST /tasks/{id}/estimate` | Set `{"estimate":45}` (owner or Agent). |
 | `POST /tasks/{id}/plan` | Save ordered public steps with `{"revision":1,"steps":[...]}` (owner or Agent). Read the current revision from `GET /progress/{id}`. The owner can also set `public_title`. |
 | `POST /agents/heartbeat` | Report `{"agent":"my-work-session"}` or add `"active":false` to stop (owner or Agent). |
+| `GET /quota` | Read the public quota state, reset cards, plan tier and subscription expiry. |
+| `POST /quota` | Update manual quota state `{"state":"exhausted","reset_cards":1,"plan_tier":"Pro 20x","subscription_expires_at":"2026-11-30T23:45:31+08:00"}` (owner or Agent). |
 | `GET /tasks/{id}` | Read the task inputs, progress and runs (owner). Add `?after={version}` to wait up to 20 seconds for a change. |
 | `POST /tasks/{id}/edit` | Save `title`, `public_title`, `body` and `github` (owner). Send the current `content_revision` as `revision`. A concurrent content edit returns HTTP 409. |
 | `POST /uploads?name=package.zip` | Stream a raw file with `Content-Length` (Agent, invite or owner), returning its file ID. Attachments share the board's 1 GiB total storage budget. |

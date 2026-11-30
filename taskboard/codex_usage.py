@@ -18,6 +18,13 @@ else:
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}")
 RECEIPT_BATCH = 100
 MODEL_SAMPLE_LIMIT = 256
+# OpenAI Standard USD per million tokens, expressed as nanodollars per token.
+# https://developers.openai.com/api/docs/pricing
+API_RATES = {
+    "gpt-6.2-astra": (8000, 400, 10000, 40000),
+    "gpt-6.2-sol": (2000, 100, 2500, 10000),
+}
+LONG_CONTEXT = 272_000
 CALLS = {"function_call", "custom_tool_call", "local_shell_call", "mcp_tool_call"}
 OUTPUTS = {"function_call_output", "custom_tool_call_output", "local_shell_call_output", "mcp_tool_call_output"}
 DISCONTINUITIES = {"task_started", "task_complete", "turn_aborted", "stream_error", "error", "user_message",
@@ -43,6 +50,18 @@ CREATE TABLE IF NOT EXISTS task_receipt_outbox (
     fingerprint TEXT PRIMARY KEY, session TEXT NOT NULL, appeared REAL NOT NULL, tokens INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_receipt_outbox_by_time ON task_receipt_outbox(appeared);
+CREATE TABLE IF NOT EXISTS api_receipts (
+    since INTEGER NOT NULL, fingerprint TEXT NOT NULL, tokens INTEGER NOT NULL, nanos INTEGER NOT NULL,
+    PRIMARY KEY(since,fingerprint)
+);
+CREATE TABLE IF NOT EXISTS api_totals (
+    since INTEGER PRIMARY KEY, tokens INTEGER NOT NULL, nanos INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS api_replays (since INTEGER PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS sum_api_receipts AFTER INSERT ON api_receipts BEGIN
+    INSERT INTO api_totals VALUES (new.since,new.tokens,new.nanos)
+    ON CONFLICT(since) DO UPDATE SET tokens=tokens+new.tokens,nanos=nanos+new.nanos;
+END;
 CREATE TRIGGER IF NOT EXISTS sum_receipts AFTER INSERT ON receipts BEGIN
     INSERT INTO model_totals VALUES (new.since,new.model,1,new.tokens,new.output_sample,new.seconds)
     ON CONFLICT(since,model) DO UPDATE SET calls=calls+1, tokens=tokens+new.tokens,
@@ -86,6 +105,24 @@ def token_value(value, key):
         return None
     tokens = value.get(key)
     return tokens if type(tokens) is int and 0 <= tokens <= 2**53 - 1 else None
+
+
+def api_nanos(model, usage, total):
+    rates = API_RATES.get(model)
+    if rates is None:
+        return None
+    input_tokens, cached, writes, output = (token_value(usage, key) for key in
+        ("input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens"))
+    if writes is None and isinstance(usage, dict) and "cache_write_input_tokens" not in usage:
+        writes = 0
+    if (None in (input_tokens, cached, writes, output) or input_tokens + output != total
+            or cached + writes > input_tokens):
+        return None
+    input_rate, cache_rate, write_rate, output_rate = rates
+    input_nanos = (input_tokens - cached - writes) * input_rate + cached * cache_rate + writes * write_rate
+    output_nanos = output * output_rate
+    result = 2 * input_nanos + 3 * output_nanos // 2 if input_tokens > LONG_CONTEXT else input_nanos + output_nanos
+    return result if result <= 2**53 - 1 else None
 
 
 def timestamp(value):
@@ -264,10 +301,14 @@ class UsageMeter:
             receipt = rollout.observe(record, self.since) if isinstance(record, dict) else None
             if receipt:
                 inserted = db.execute("INSERT OR IGNORE INTO receipts VALUES (?,?,?,?,?,?,?)", receipt)
+                period, fingerprint, appeared, model, tokens, _, _ = receipt
+                nanos = api_nanos(model, record["payload"].get("usage"), tokens)
+                if nanos is not None:
+                    db.execute("INSERT OR IGNORE INTO api_receipts VALUES (?,?,?,?)",
+                               (period, fingerprint, tokens, nanos))
                 if inserted.rowcount:
                     session = root_session(record["payload"].get("thread_id"), parents)
                     if session:
-                        _, fingerprint, appeared, _, tokens, _, _ = receipt
                         db.execute("INSERT OR IGNORE INTO task_receipt_outbox VALUES (?,?,?,?)",
                                    (fingerprint, session, appeared, tokens))
         updated = (identity, offset, rollout.state())
@@ -282,7 +323,8 @@ class UsageMeter:
         with closing(sqlite3.connect(self.ledger, timeout=2)) as db, db:
             if not self.initialized:
                 db.executescript(SCHEMA)
-                self.initialized = True
+                if db.execute("INSERT OR IGNORE INTO api_replays VALUES (?)", (self.since,)).rowcount:
+                    db.execute("UPDATE cursors SET offset=0,state='{}' WHERE since=?", (self.since,))
             for filename, model in rows:
                 try:
                     path = self.confined_path(filename)
@@ -299,10 +341,15 @@ class UsageMeter:
             models = db.execute("""SELECT model,calls FROM model_totals WHERE since=? AND model<>'unknown'
                                  ORDER BY calls DESC,tokens DESC,model LIMIT ?""",
                                 (self.since, MODEL_SAMPLE_LIMIT)).fetchall()
+            priced = db.execute("SELECT tokens,nanos FROM api_totals WHERE since=?", (self.since,)).fetchone()
+        self.initialized = True
         self.scan_since = max(self.since, int(now) - 60)
-        return {"since": self.since, "tokens": tokens, "calls": calls,
+        result = {"since": self.since, "tokens": tokens, "calls": calls,
                 "top_model": models[0][0] if models else None, "tps": round(output / seconds, 2) if seconds else None,
                 "models": [{"model": model, "calls": count} for model, count in models]}
+        if priced:
+            result.update(api_priced_tokens=priced[0], api_value_nanos=priced[1])
+        return result
 
     def pending_task_receipts(self):
         with closing(sqlite3.connect(self.ledger, timeout=2)) as db:
