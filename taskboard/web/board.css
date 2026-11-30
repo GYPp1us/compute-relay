@@ -147,6 +147,8 @@ details form { margin-top: 13px; }
 .usage-totals dt { color: var(--muted); font-size: .78rem; font-weight: 650; }
 .usage-totals dd { margin: 0; color: #204e42; font-size: 1.1rem; font-variant-numeric: tabular-nums; font-weight: 750; }
 .usage-totals .usage-value { border-top: 1px solid #dce7e0; padding-top: 4px; }
+.usage-peak { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 6px; margin-top: 5px; padding-top: 5px; border-top: 1px solid #dce7e0; }
+.usage-peak b { font-size: .95rem; font-variant-numeric: tabular-nums; }
 .usage-models { grid-column: 1/-1; }
 .usage-models header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .usage-models h3 { margin: 0; font-size: .83rem; }
@@ -338,7 +340,8 @@ progress::-moz-progress-bar { background: #32846b; }
 :root[data-theme="exhausted"] .usage-models li strong,
 :root[data-theme="exhausted"] .meter-label strong,
 :root[data-theme="exhausted"] .task-usage-line { color: #8c1b27; }
-:root[data-theme="exhausted"] .usage-totals .usage-value { border-top-color: #e8cfd2; }
+:root[data-theme="exhausted"] .usage-totals .usage-value,
+:root[data-theme="exhausted"] .usage-peak { border-top-color: #e8cfd2; }
 :root[data-theme="exhausted"] .usage-models meter,
 :root[data-theme="exhausted"] .usage-models meter::-webkit-meter-bar { background: #f0dde0; }
 :root[data-theme="exhausted"] .usage-models meter::-webkit-meter-optimum-value { background: #c92a3b; }

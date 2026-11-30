@@ -4,6 +4,7 @@ import os
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -331,6 +332,7 @@ class TaskBoardTest(unittest.TestCase):
         usage = {"since": 1700000000, "tokens": 2_345_678_901, "calls": 35, "top_model": "gpt-example", "tps": 4.75}
         self.assertIsNone(self.request("dashboard")["codex_usage"])
         self.request(route, token, {"codex_usage": {**usage, "tps": float("inf")}}, status=400)
+        self.request(route, token, {"codex_usage": {**usage, "recent_peak": {"at": time.time(), "tps": -1}}}, status=400)
         self.request(route, token, {"codex_usage": {**usage, "calls": True}}, status=400)
         self.request(route, token, {"codex_usage": {**usage, "top_model": "<script>"}}, status=400)
         self.request(route, token, {"codex_usage": {**usage, "private": "discard"}})
@@ -398,8 +400,10 @@ class TaskBoardTest(unittest.TestCase):
             reports.append(("telemetry/" + name, token))
         sample = {"since": 1700000000, "tokens": 120, "calls": 2, "top_model": None, "tps": None,
                   "models": [{"model": "model-a", "calls": 1}, {"model": "model-b", "calls": 1}]}
-        self.request(*reports[0], {"codex_usage": sample})
+        now = time.time()
+        self.request(*reports[0], {"codex_usage": {**sample, "recent_peak": {"at": now, "tps": 9.0}}})
         self.request(*reports[1], {"codex_usage": {**sample, "tokens": 150, "calls": 5,
+                     "recent_peak": {"at": now, "tps": 4.0},
                      "models": [{"model": "model-a", "calls": 2}, {"model": "model-b", "calls": 1},
                                 {"model": "model-c", "calls": 1}, {"model": "model-d", "calls": 1}]}})
         self.request(*reports[0], {"codex_usage": {**sample, "models": sample["models"] * 2}}, status=400)
@@ -408,6 +412,12 @@ class TaskBoardTest(unittest.TestCase):
         self.request(*reports[1], {"cpu": 10})
         total = self.request("dashboard")["codex_usage"]
         self.assertEqual((total["tokens"], total["calls"], total["reporters"]), (270, 7, 2))
+        self.assertEqual((total["peak_tps"], total["peak_window_seconds"]), (9.0, 60))
+        self.request(*reports[0], {"codex_usage": {**sample, "recent_peak": {"at": now-61, "tps": 90.0}}})
+        self.assertEqual(self.request("dashboard")["codex_usage"]["peak_tps"], 4.0)
+        with self.board.db() as db:
+            db.execute("UPDATE machines SET codex_usage_sampled=1 WHERE worker_name='codex-reporter-1'")
+        self.assertIsNone(self.request("dashboard")["codex_usage"]["peak_tps"])
         self.assertEqual(total["top_models"], [{"model": "model-a", "percent": 42.857},
                                                {"model": "model-b", "percent": 28.571},
                                                {"model": "model-c", "percent": 14.286}])
@@ -536,8 +546,11 @@ class CodexUsageTest(unittest.TestCase):
         meter = UsageMeter(self.home, self.ledger, self.since)
         self.assertEqual(meter.refresh(now=self.since + 115), {
             "since": self.since, "tokens": 830, "calls": 6, "top_model": "gpt-example", "tps": 4.75,
+            "recent_peak": {"tps": 3.0, "at": self.since + 61},
             "models": [{"model": "gpt-example", "calls": 5}, {"model": "other-model", "calls": 1}],
         })
+        self.assertEqual(meter.refresh(now=self.since + 65)["recent_peak"]["tps"], 10.0)
+        self.assertNotIn("recent_peak", meter.refresh(now=self.since + 121))
 
     def test_api_value_rates_and_legacy_receipt_replay(self):
         usage = {"input_tokens": 1000, "cached_input_tokens": 800, "cache_write_input_tokens": 100,
@@ -576,6 +589,7 @@ class CodexUsageTest(unittest.TestCase):
         restarted = UsageMeter(self.home, self.ledger, self.since)
         self.assertEqual(restarted.refresh(now=self.since + 22), {
             "since": self.since, "tokens": 90, "calls": 3, "top_model": "gpt-example", "tps": 3.0,
+            "recent_peak": {"tps": 3.0, "at": self.since + 22},
             "models": [{"model": "gpt-example", "calls": 3}],
         })
 

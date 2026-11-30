@@ -291,7 +291,7 @@ function renderUsage(usage) {
   document.querySelector("#usage-context").innerHTML = usage ?
     '<span>' + (usage.reporters > 1 ? '合计 ' + usage.reporters + ' 台设备' : escapeText(usage.label)) +
     ' · ' + time(usage.since) + ' 起累计</span>' +
-    (usage.reporters > 1 ? '<span>TPS · ' + escapeText(usage.label) + '</span>' : '') +
+    (usage.reporters > 1 ? '<span>累计平均 TPS · ' + escapeText(usage.label) + '</span>' : '') +
     '<span>更新于 ' + time(usage.sampled) + '（北京时间）</span>' : "";
   const models = (usage?.top_models || []).map(({model, percent}) => {
     const label = percent < 0.1 ? "&lt;0.1%" : percent.toFixed(1) + "%";
@@ -308,7 +308,10 @@ function renderUsage(usage) {
     '<div class="usage-value"><dt>API 等价值</dt><dd>' + money + '</dd></div>' +
     '<div><dt title="以 OpenAI 标准费率估算，缓存写入采用 30 分钟单价">标准价估算' + coverage + '</dt></div></dl>' +
     '<div class="metric usage-tps"><span>累计平均 TPS</span><strong>' + number(usage?.tps) +
-    '</strong><small>可信区间输出 Token / 秒</small></div>' +
+    '</strong><small>可信区间输出 Token / 秒</small>' +
+    '<div class="usage-peak"><span>实时最高 TPS</span><b>' +
+    (Number.isFinite(usage?.peak_tps) ? number(usage.peak_tps) : '暂无样本') +
+    '</b></div><small>最近 ' + (usage?.peak_window_seconds || 60) + ' 秒 · 所有设备</small></div>' +
     '<section class="usage-models" aria-labelledby="usage-models-heading"><header><h3 id="usage-models-heading">模型调用占比</h3>' +
     '<span>前 3 名</span></header>' +
     (models ? '<ol>' + models + '</ol>' : '<p class="hint">等待模型分布上报</p>') + '</section>';

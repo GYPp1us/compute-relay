@@ -18,6 +18,7 @@ else:
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}")
 RECEIPT_BATCH = 100
 MODEL_SAMPLE_LIMIT = 256
+PEAK_WINDOW_SECONDS = 60
 # OpenAI Standard USD per million tokens, expressed as nanodollars per token.
 # https://developers.openai.com/api/docs/pricing
 API_RATES = {
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS receipts (
     model TEXT NOT NULL, tokens INTEGER NOT NULL, output_sample INTEGER NOT NULL, seconds REAL NOT NULL,
     PRIMARY KEY(since, fingerprint)
 );
+CREATE INDEX IF NOT EXISTS receipts_recent_tps ON receipts(since, appeared) WHERE seconds > 0;
 CREATE TABLE IF NOT EXISTS cursors (
     since INTEGER NOT NULL, path TEXT NOT NULL, identity TEXT NOT NULL, offset INTEGER NOT NULL,
     state TEXT NOT NULL, PRIMARY KEY(since, path)
@@ -342,6 +344,10 @@ class UsageMeter:
                                  ORDER BY calls DESC,tokens DESC,model LIMIT ?""",
                                 (self.since, MODEL_SAMPLE_LIMIT)).fetchall()
             priced = db.execute("SELECT tokens,nanos FROM api_totals WHERE since=?", (self.since,)).fetchone()
+            peak = db.execute("""SELECT output_sample / seconds AS tps, appeared FROM receipts
+                                 WHERE since=? AND seconds>0 AND appeared>? AND appeared<=?
+                                 ORDER BY tps DESC, appeared DESC LIMIT 1""",
+                              (self.since, now - PEAK_WINDOW_SECONDS, now)).fetchone()
         self.initialized = True
         self.scan_since = max(self.since, int(now) - 60)
         result = {"since": self.since, "tokens": tokens, "calls": calls,
@@ -349,6 +355,8 @@ class UsageMeter:
                 "models": [{"model": model, "calls": count} for model, count in models]}
         if priced:
             result.update(api_priced_tokens=priced[0], api_value_nanos=priced[1])
+        if peak:
+            result["recent_peak"] = {"tps": round(peak[0], 2), "at": peak[1]}
         return result
 
     def pending_task_receipts(self):

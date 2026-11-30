@@ -20,7 +20,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
-from .codex_usage import MODEL, MODEL_SAMPLE_LIMIT, RECEIPT_BATCH
+from .codex_usage import MODEL, MODEL_SAMPLE_LIMIT, PEAK_WINDOW_SECONDS, RECEIPT_BATCH
 
 
 WEB = Path(__file__).with_name("web")
@@ -212,6 +212,13 @@ def codex_usage_info(value):
     if sum(item["calls"] for item in counts) > calls:
         raise Problem(400, "模型调用次数超过总量")
     result = {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps, "models": counts}
+    if "recent_peak" in value:
+        peak = value["recent_peak"]
+        if (not isinstance(peak, dict) or type(peak.get("tps")) not in (int, float)
+                or not 0 <= peak["tps"] <= 2**53 - 1 or type(peak.get("at")) not in (int, float)
+                or not since <= peak["at"] <= 253402300799):
+            raise Problem(400, "无效的实时最高 TPS")
+        result["recent_peak"] = {"tps": peak["tps"], "at": peak["at"]}
     if "api_value_nanos" in value or "api_priced_tokens" in value:
         nanos, priced = (value.get(key) for key in ("api_value_nanos", "api_priced_tokens"))
         if (type(nanos) is not int or not 0 <= nanos <= 2**53 - 1
@@ -776,7 +783,11 @@ class Board:
             top_models = [{"model": model, "percent": round(100 * count / calls, 3)}
                           for model, count in sorted(model_counts.items(), key=lambda pair: (-pair[1], pair[0]))[:3]]
             priced = [report for report in totals if report.get("api_priced_tokens", 0) > 0]
+            peaks = [report["recent_peak"]["tps"] for row, report in zip(usage_rows, totals)
+                     if "recent_peak" in report and now - row["codex_usage_sampled"] < CODEX_REPORT_WINDOW
+                     and now - PEAK_WINDOW_SECONDS < report["recent_peak"]["at"] <= now]
             result["codex_usage"] = {**{key: totals[0][key] for key in ("top_model", "tps")},
+                                     "peak_tps": max(peaks, default=None), "peak_window_seconds": PEAK_WINDOW_SECONDS,
                                      "label": usage_row["label"], "reporters": len(totals), "top_models": top_models,
                                      "since": min(usage["since"] for usage in totals),
                                      "tokens": sum(usage["tokens"] for usage in totals),
