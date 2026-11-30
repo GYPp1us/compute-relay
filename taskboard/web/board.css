@@ -355,7 +355,10 @@ progress::-moz-progress-bar { background: #32846b; }
 :root[data-theme="exhausted"] pre { background: #f6ecee; }
 :root[data-theme="exhausted"] .md :not(pre) > code { background: #f5e5e7; }
 
-.quota-countdown { font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace; }
+.quota-countdown { font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace; white-space: nowrap; }
+@media (max-width: 480px) {
+  .overview-metrics .quota-metric strong { font-size: clamp(.95rem, 4.1vw, 1.32rem); white-space: nowrap; }
+}
 
 .quota-banner {
   position: relative;

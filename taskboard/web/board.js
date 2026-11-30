@@ -322,15 +322,14 @@ function renderOverview(data, owner) {
   if (exhausted) {
     const cards = Number.isInteger(quota.reset_cards) ? quota.reset_cards + " 张" : "—";
     const expiresAt = quota.subscription_expires_at;
-    const expiryHint = Number.isFinite(expiresAt) ? "到期 " + formatExpiryShort(expiresAt) : "未设置到期时间";
     const tier = quota.plan_tier ? escapeText(quota.plan_tier) : "—";
     document.querySelector("#metrics").innerHTML =
       '<div class="metric quota-metric"><span>剩余重置卡</span><strong>' + escapeText(cards) +
-      '</strong><small>手动维护 · 可重置限额</small></div>' +
+      '</strong><small>可重置限额</small></div>' +
       '<div class="metric quota-metric"><span>距离订阅到期</span><strong id="quota-countdown" class="quota-countdown">' +
-      escapeText(formatCountdown(expiresAt)) + '</strong><small>' + escapeText(expiryHint) + '</small></div>' +
+      escapeText(formatCountdown(expiresAt)) + '</strong></div>' +
       '<div class="metric quota-metric"><span>当前订阅档位</span><strong>' + tier +
-      '</strong><small>手动维护 · 周额度暂已触顶</small></div>';
+      '</strong><small>周额度暂已触顶</small></div>';
     return;
   }
   const online = data.machines.filter(machine => onlineStates.has(machine.state)).length;
