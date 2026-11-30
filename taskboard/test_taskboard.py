@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 from taskboard.client import register, schedule
 from taskboard.codex_activity import active_agents
 from taskboard.codex_usage import ULTRAFAST_LIST_PRICE_START, Rollout, UsageMeter, api_nanos, session_fingerprint
-from taskboard.quota_sync import quota_windows
+from taskboard.quota_sync import quota_windows, recent_quota_receipt
 from taskboard.server import Board, Handler
 from taskboard.worker import expand_zip
 
@@ -555,6 +555,19 @@ class CodexActivityTest(unittest.TestCase):
 
 class CodexUsageTest(unittest.TestCase):
     since = 1700000000
+
+    def test_recent_quota_receipt_preserves_observation_time_and_account(self):
+        (self.home / "auth.json").write_text(json.dumps({"tokens": {"account_id": "active"}}), encoding="utf-8")
+        def observation(offset, used, reset):
+            return self.record(offset, "event_msg", type="token_count", rate_limits={"limit_id": "codex",
+                               "primary": {"used_percent": used, "window_minutes": 10080, "resets_at": reset}})
+        reset = self.since + 10000
+        self.rollout("match", [self.record(0, "session_meta", creator_account_id="active"),
+                     observation(15, 7, reset), observation(20, 8, reset), observation(22, 9, self.since+24)])
+        self.rollout("other", [self.record(0, "session_meta", creator_account_id="other"), observation(24, 90, reset)])
+        self.assertEqual(recent_quota_receipt(self.home, 30, self.since + 25),
+                         (self.since+20, [{"minutes": 10080, "used": 8, "reset": reset}]))
+        self.assertIsNone(recent_quota_receipt(self.home, 30, self.since + 60))
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
