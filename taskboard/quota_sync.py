@@ -1,11 +1,13 @@
 """Read the signed-in Codex account's rate limits and publish a task board sample."""
 import argparse
 import json
+import logging
 import os
 import shutil
 import subprocess
 import threading
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -46,7 +48,8 @@ def read_limits(proxy=None):
                     response = json.loads(line)
                     if response.get("id") == request_id:
                         if "error" in response:
-                            raise RuntimeError("Codex account request failed")
+                            code = response["error"].get("code")
+                            raise RuntimeError(f"Codex request {request_id} failed (RPC {code if type(code) is int else 'unknown'})")
                         return response["result"]
                 raise RuntimeError("Codex closed the account connection")
 
@@ -82,10 +85,31 @@ def main():
     parser.add_argument("--access-file", type=Path, default=DEFAULT_ACCESS)
     parser.add_argument("--url")
     parser.add_argument("--codex-proxy", help="Local HTTP proxy used by the Codex account connection")
+    parser.add_argument("--log-file", type=Path, help="Write a bounded local log of sampling outcomes")
     args = parser.parse_args()
-    base, token = settings(args)
-    windows = quota_windows(read_limits(args.codex_proxy))
-    json_post(base, token, "quota/usage", {"sampled": int(time.time()), "windows": windows})
+    log = logging.getLogger("taskboard.quota")
+    if args.log_file:
+        handler = RotatingFileHandler(args.log_file, maxBytes=65536, backupCount=1, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        log.addHandler(handler)
+        log.setLevel(logging.INFO)
+    stage = "configuration"
+    start = time.monotonic()
+    try:
+        base, token = settings(args)
+        stage = "account"
+        result = read_limits(args.codex_proxy)
+        stage = "quota-windows"
+        windows = quota_windows(result)
+        stage = "publish"
+        sampled = int(time.time())
+        json_post(base, token, "quota/usage", {"sampled": sampled, "windows": windows})
+        log.info("published sample=%d elapsed=%.1fs", sampled, time.monotonic() - start)
+    except Exception as error:
+        reason = str(error) if stage == "account" and type(error) is RuntimeError else type(error).__name__
+        log.error("failed stage=%s error=%s errno=%s elapsed=%.1fs",
+                  stage, reason, getattr(error, "errno", None), time.monotonic() - start)
+        raise
 
 
 if __name__ == "__main__":

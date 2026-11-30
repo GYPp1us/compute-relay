@@ -400,9 +400,9 @@ function renderUsage(usage) {
 
 function renderQuotaUsage(sample) {
   const now = Date.now() / 1000;
-  const stale = sample && now - sample.sampled >= 1200;
+  const stale = sample && now - sample.sampled >= 300;
   const heading = '<header><h2>Codex 剩余额度</h2><small>' + (sample ?
-    (stale ? '上报暂缓 · ' : '') + '采样 ' + usageClock.format(new Date(sample.sampled * 1000)) + '（北京时间）' :
+    (stale ? '上报延迟' : '每 2 分钟采样') + ' · ' + usageClock.format(new Date(sample.sampled * 1000)) + '（北京时间）' :
     '等待采样') + '</small></header>';
   const rows = (sample?.windows || []).map(({minutes, used, reset, forecast, exhausts_at, trend_seconds}) => {
     const label = minutes === 10080 ? '周额度' : minutes % 60 === 0 ? minutes / 60 + ' 小时额度' : minutes + ' 分钟额度';
