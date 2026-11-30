@@ -355,17 +355,23 @@ progress::-moz-progress-bar { background: #32846b; }
 :root[data-theme="exhausted"] pre { background: #f6ecee; }
 :root[data-theme="exhausted"] .md :not(pre) > code { background: #f5e5e7; }
 
+:root[data-theme="exhausted"] .dash-section,
+:root[data-theme="exhausted"] #machine-entry { scroll-margin-block-start: 72px; }
+
 .quota-countdown { font-family: "Cascadia Code", "JetBrains Mono", Consolas, ui-monospace, monospace; white-space: nowrap; }
 @media (max-width: 480px) {
   .overview-metrics .quota-metric strong { font-size: clamp(.95rem, 4.1vw, 1.32rem); white-space: nowrap; }
 }
 
 .quota-banner {
-  position: relative;
+  position: sticky;
+  top: 0;
+  z-index: 40;
   background: #1a0608;
   color: #ffe2e5;
   overflow: hidden;
   border-bottom: 1px solid #6e151f;
+  box-shadow: 0 4px 16px #24060a38;
 }
 .quota-banner::before,
 .quota-banner::after {
