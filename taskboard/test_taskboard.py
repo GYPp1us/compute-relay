@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 from taskboard.client import register, schedule
 from taskboard.codex_activity import active_agents
 from taskboard.codex_usage import UsageMeter, api_nanos, session_fingerprint
+from taskboard.quota_sync import quota_windows
 from taskboard.server import Board, Handler
 from taskboard.worker import expand_zip
 
@@ -71,6 +72,31 @@ class TaskBoardTest(unittest.TestCase):
             self.file(self.invite, "first.zip", b"12345")
             self.request("uploads?name=second.zip", self.board.token("agent"), b"6789", status=507)
             self.file(self.owner, "last.txt", b"678")
+
+    def test_unlisted_task_retains_history_and_leaves_all_lists(self):
+        agent = self.board.token("agent")
+        ident = self.request("tasks", agent, {"title": "Archive", "body": "Archive"}, status=201)["id"]
+        route = "tasks/" + ident + "/listing"
+        original = self.request("progress/" + ident)
+        self.request(route, agent, {"listed": False}, status=403)
+        self.request(route, self.owner, {"listed": "false"}, status=400)
+        for listed in (False, False, True):
+            self.assertEqual(self.request(route, self.owner, {"listed": listed}), {"listed": listed})
+            for path, token in (("dashboard", ""), ("scheduler", agent), ("tasks", self.owner)):
+                self.assertEqual(ident in {t["id"] for t in self.request(path, token)["tasks"]}, listed)
+            self.assertEqual(self.request("progress/" + ident), original)
+
+    def test_quota_windows_keep_latest_account_sample(self):
+        sample = {"sampled": int(time.time()) - 2, "windows": quota_windows({"rateLimitsByLimitId": {
+            "codex": {"primary": {"windowDurationMins": 10080, "usedPercent": 19, "resetsAt": None},
+                      "secondary": None}}})}
+        agent = self.board.token("agent")
+        self.request("quota/usage", self.invite, sample, status=403)
+        self.request("quota/usage", agent, sample)
+        self.request("quota/usage", agent, {"sampled": sample["sampled"] - 1, "windows": [
+            {"minutes": 10080, "used": 100, "reset": None}]})
+        self.request("quota/usage", agent, {"sampled": sample["sampled"], "windows": []}, status=400)
+        self.assertEqual(self.request("dashboard")["quota_usage"], sample)
 
     def test_agent_registers_with_its_access_file_and_download_ticket(self):
         access_file = self.board.root / "access.html"
@@ -545,6 +571,7 @@ class CodexUsageTest(unittest.TestCase):
         ])
         meter = UsageMeter(self.home, self.ledger, self.since)
         self.assertEqual(meter.refresh(now=self.since + 115), {
+            "peak_history": {"end": self.since + 100, "values": [None] * 55 + [10.0, 10.0, 10.0, 3.0, 3.0]},
             "since": self.since, "tokens": 830, "calls": 6, "top_model": "gpt-example", "tps": 4.75,
             "recent_peak": {"tps": 3.0, "at": self.since + 61},
             "models": [{"model": "gpt-example", "calls": 5}, {"model": "other-model", "calls": 1}],
@@ -588,6 +615,7 @@ class CodexUsageTest(unittest.TestCase):
             stream.write(self.receipt(22, "c", 40, 30, 90))
         restarted = UsageMeter(self.home, self.ledger, self.since)
         self.assertEqual(restarted.refresh(now=self.since + 22), {
+            "peak_history": {"end": self.since + 20, "values": [None] * 60},
             "since": self.since, "tokens": 90, "calls": 3, "top_model": "gpt-example", "tps": 3.0,
             "recent_peak": {"tps": 3.0, "at": self.since + 22},
             "models": [{"model": "gpt-example", "calls": 3}],

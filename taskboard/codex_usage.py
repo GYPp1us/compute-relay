@@ -19,6 +19,8 @@ MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}")
 RECEIPT_BATCH = 100
 MODEL_SAMPLE_LIMIT = 256
 PEAK_WINDOW_SECONDS = 60
+PEAK_STEP = 20
+PEAK_POINTS = 60
 # OpenAI Standard USD per million tokens, expressed as nanodollars per token.
 # https://developers.openai.com/api/docs/pricing
 API_RATES = {
@@ -237,6 +239,21 @@ class Rollout:
         return since, key, appeared, self.model, tokens, output if seconds else 0, seconds
 
 
+def rolling_peaks(db, since, now):
+    end = int(now) // PEAK_STEP * PEAK_STEP
+    span = PEAK_WINDOW_SECONDS // PEAK_STEP
+    buckets = dict(db.execute("""SELECT CAST((? - appeared) / ? AS INTEGER) AS bucket,
+                                        MAX(output_sample / seconds)
+                                 FROM receipts WHERE since=? AND seconds>0 AND appeared>? AND appeared<=?
+                                 GROUP BY bucket""", (end, PEAK_STEP, since,
+                                                      end - (PEAK_POINTS + span - 1) * PEAK_STEP, end)))
+    values = []
+    for offset in reversed(range(PEAK_POINTS)):
+        peak = max((buckets[i] for i in range(offset, offset + span) if i in buckets), default=None)
+        values.append(round(peak, 2) if peak is not None else None)
+    return {"end": end, "values": values}
+
+
 class UsageMeter:
     def __init__(self, home, ledger, since):
         if type(since) is not int or since <= 0:
@@ -344,6 +361,7 @@ class UsageMeter:
                                  ORDER BY calls DESC,tokens DESC,model LIMIT ?""",
                                 (self.since, MODEL_SAMPLE_LIMIT)).fetchall()
             priced = db.execute("SELECT tokens,nanos FROM api_totals WHERE since=?", (self.since,)).fetchone()
+            history = rolling_peaks(db, self.since, now)
             peak = db.execute("""SELECT output_sample / seconds AS tps, appeared FROM receipts
                                  WHERE since=? AND seconds>0 AND appeared>? AND appeared<=?
                                  ORDER BY tps DESC, appeared DESC LIMIT 1""",
@@ -357,6 +375,7 @@ class UsageMeter:
             result.update(api_priced_tokens=priced[0], api_value_nanos=priced[1])
         if peak:
             result["recent_peak"] = {"tps": round(peak[0], 2), "at": peak[1]}
+        result["peak_history"] = history
         return result
 
     def pending_task_receipts(self):

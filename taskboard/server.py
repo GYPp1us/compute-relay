@@ -20,7 +20,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlsplit
 from urllib.request import Request, urlopen
 
-from .codex_usage import MODEL, MODEL_SAMPLE_LIMIT, PEAK_WINDOW_SECONDS, RECEIPT_BATCH
+from .codex_usage import MODEL, MODEL_SAMPLE_LIMIT, PEAK_POINTS, PEAK_STEP, PEAK_WINDOW_SECONDS, RECEIPT_BATCH
 
 
 WEB = Path(__file__).with_name("web")
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     public_title TEXT NOT NULL DEFAULT '',
     public_steps TEXT NOT NULL DEFAULT '[]', plan_revision INTEGER NOT NULL DEFAULT 0, plan_updated REAL,
     machine_id TEXT REFERENCES machines(id), estimate INTEGER,
-    state TEXT NOT NULL DEFAULT 'waiting', note TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'waiting', note TEXT NOT NULL DEFAULT '', listed INTEGER NOT NULL DEFAULT 1,
     created REAL NOT NULL, updated REAL NOT NULL, version INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS updates (
@@ -88,6 +88,9 @@ CREATE TABLE IF NOT EXISTS quota_status (
     id INTEGER PRIMARY KEY CHECK(id=1), state TEXT NOT NULL DEFAULT 'normal',
     reset_cards INTEGER NOT NULL DEFAULT 0, plan_tier TEXT NOT NULL DEFAULT '',
     subscription_expires_at REAL, banner_message TEXT NOT NULL DEFAULT '', updated REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS quota_usage (
+    id INTEGER PRIMARY KEY CHECK(id=1), sampled INTEGER NOT NULL, windows TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS files_for_task ON files(task_id, update_id, run_id);
 CREATE INDEX IF NOT EXISTS updates_for_task ON updates(task_id, id);
@@ -212,6 +215,15 @@ def codex_usage_info(value):
     if sum(item["calls"] for item in counts) > calls:
         raise Problem(400, "模型调用次数超过总量")
     result = {"since": since, "tokens": tokens, "calls": calls, "top_model": model, "tps": tps, "models": counts}
+    if "peak_history" in value:
+        history = value["peak_history"]
+        if (not isinstance(history, dict) or type(history.get("end")) is not int
+                or not 0 < history["end"] <= time.time() + 60 or history["end"] % PEAK_STEP
+                or not isinstance(history.get("values"), list) or len(history["values"]) != PEAK_POINTS
+                or any(v is not None and (type(v) not in (int, float) or not 0 <= v <= 2**53 - 1)
+                       for v in history["values"])):
+            raise Problem(400, "无效的 TPS 历史记录")
+        result["peak_history"] = {"end": history["end"], "values": history["values"]}
     if "recent_peak" in value:
         peak = value["recent_peak"]
         if (not isinstance(peak, dict) or type(peak.get("tps")) not in (int, float)
@@ -226,6 +238,22 @@ def codex_usage_info(value):
             raise Problem(400, "无效的 API 估值")
         result.update(api_value_nanos=nanos, api_priced_tokens=priced)
     return result
+
+
+def combined_peaks(reports, now):
+    histories = [report["peak_history"] for report in reports if "peak_history" in report]
+    if not histories:
+        return None
+    tick = int(now) // PEAK_STEP * PEAK_STEP
+    end = min(tick, max(tick - PEAK_STEP, max(h["end"] for h in histories)))
+    values = [None] * PEAK_POINTS
+    for history in histories:
+        shift = (end - history["end"]) // PEAK_STEP
+        for i, value in enumerate(history["values"]):
+            index = i - shift
+            if value is not None and 0 <= index < PEAK_POINTS and (values[index] is None or value > values[index]):
+                values[index] = value
+    return {"end": end, "step": PEAK_STEP, "values": values}
 
 
 def codex_task_receipts(value):
@@ -295,7 +323,8 @@ class Board:
             for name, definition in (("public_title", "TEXT NOT NULL DEFAULT ''"),
                                      ("machine_id", "TEXT REFERENCES machines(id)"), ("estimate", "INTEGER"),
                                      ("public_steps", "TEXT NOT NULL DEFAULT '[]'"),
-                                     ("plan_revision", "INTEGER NOT NULL DEFAULT 0"), ("plan_updated", "REAL")):
+                                     ("plan_revision", "INTEGER NOT NULL DEFAULT 0"), ("plan_updated", "REAL"),
+                                     ("listed", "INTEGER NOT NULL DEFAULT 1")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE tasks ADD COLUMN {name} {definition}")
             columns = {column["name"] for column in db.execute("PRAGMA table_info(machines)")}
@@ -434,6 +463,27 @@ class Board:
             return quota_view(db.execute("SELECT * FROM quota_status WHERE id=1").fetchone())
         with self.db() as conn:
             return quota_view(conn.execute("SELECT * FROM quota_status WHERE id=1").fetchone())
+
+    def set_quota_usage(self, data):
+        sampled, windows = data.get("sampled"), data.get("windows")
+        if (type(sampled) is not int or not 0 < sampled <= time.time() + 60
+                or not isinstance(windows, list) or not 1 <= len(windows) <= 2):
+            raise Problem(400, "无效的额度采样")
+        clean = []
+        for window in windows:
+            if not isinstance(window, dict):
+                raise Problem(400, "无效的额度窗口")
+            minutes, used, reset = (window.get(key) for key in ("minutes", "used", "reset"))
+            if (type(minutes) is not int or not 1 <= minutes <= 525600
+                    or type(used) not in (int, float) or not 0 <= used <= 100
+                    or (reset is not None and (type(reset) is not int or not 0 < reset <= 253402300799))):
+                raise Problem(400, "无效的额度窗口")
+            clean.append({"minutes": minutes, "used": used, "reset": reset})
+        with self.db() as db:
+            db.execute("""INSERT INTO quota_usage VALUES (1,?,?)
+                ON CONFLICT(id) DO UPDATE SET sampled=excluded.sampled, windows=excluded.windows
+                WHERE excluded.sampled >= quota_usage.sampled""", (sampled, json.dumps(clean)))
+        return {"ok": True}
 
     def set_quota(self, data):
         if not data or not set(data).issubset(QUOTA_FIELDS):
@@ -730,6 +780,7 @@ class Board:
         with self.db() as db:
             db.execute("BEGIN")
             quota = self.get_quota(db)
+            sample = db.execute("SELECT sampled,windows FROM quota_usage WHERE id=1").fetchone()
             machines = self.machine_views(db, public)
             working_agents = db.execute("SELECT COUNT(*) FROM agent_activity WHERE seen>?",
                                         (now - AGENT_WINDOW,)).fetchone()[0]
@@ -744,7 +795,7 @@ class Board:
                 FROM tasks LEFT JOIN (
                     SELECT task_id,SUM(tokens) AS tokens,SUM(calls) AS calls,COUNT(*) AS sessions
                     FROM task_session_usage GROUP BY task_id
-                ) AS usage ON usage.task_id=tasks.id ORDER BY updated DESC,id"""):
+                ) AS usage ON usage.task_id=tasks.id WHERE tasks.listed=1 ORDER BY updated DESC,id"""):
                 state = self.progress_state(row["state"])
                 task = {"id": row["id"], "title": row["title"] if owner else row["public_title"] or "任务进度",
                         "state": state, "estimate": display_estimate(state, row["estimate"]),
@@ -770,7 +821,8 @@ class Board:
         result = {"machines": machines, "tasks": tasks, "working_agents": working_agents,
                   "codex_active_main": main, "codex_active_subagents": children,
                   "codex_active_agents": main + children if reports else None, "codex_usage": None,
-                  "quota": quota}
+                  "quota": quota, "quota_usage": {"sampled": sample["sampled"], "windows": json.loads(sample["windows"])}
+                  if sample else None}
         if usage_rows:
             usage_row = usage_rows[0]
             totals = [json.loads(row["codex_usage"]) for row in usage_rows]
@@ -788,6 +840,7 @@ class Board:
                      and now - PEAK_WINDOW_SECONDS < report["recent_peak"]["at"] <= now]
             result["codex_usage"] = {**{key: totals[0][key] for key in ("top_model", "tps")},
                                      "peak_tps": max(peaks, default=None), "peak_window_seconds": PEAK_WINDOW_SECONDS,
+                                     "peak_history": combined_peaks(totals, now),
                                      "label": usage_row["label"], "reporters": len(totals), "top_models": top_models,
                                      "since": min(usage["since"] for usage in totals),
                                      "tokens": sum(usage["tokens"] for usage in totals),
@@ -1176,6 +1229,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, board.heartbeat(self.data()))
         if not get and path[1:] == ["quota"] and scheduling:
             return self.reply(200, board.set_quota(self.data()))
+        if not get and path[1:] == ["quota", "usage"] and scheduling:
+            return self.reply(200, board.set_quota_usage(self.data()))
         if not get and path[1:] == ["uploads"] and role in SUBMIT_ROLES:
             return self.reply(201, board.upload(self.rfile, self.length(), qs.get("name", [""])[0], role))
         if path[1:] == ["tasks"]:
@@ -1185,7 +1240,7 @@ class Handler(BaseHTTPRequestHandler):
                              for row in db.execute("""SELECT id,title,state,created,updated,
                                (SELECT body FROM updates WHERE task_id=tasks.id AND kind='progress' AND trim(body)<>''
                                 ORDER BY id DESC LIMIT 1) AS note
-                               FROM tasks ORDER BY updated DESC, id""")]
+                               FROM tasks WHERE listed=1 ORDER BY updated DESC, id""")]
                 return self.reply(200, {"tasks": tasks})
             if not get and role in SUBMIT_ROLES:
                 return self.reply(201, board.create(self.data(), role))
@@ -1198,6 +1253,14 @@ class Handler(BaseHTTPRequestHandler):
                 value = percentage(self.data().get("estimate"))
                 return self.reply(201, board.update(task_id, {"estimate": value}))
         if task_id and owner:
+            if not get and path[3:] == ["listing"]:
+                listed = self.data().get("listed")
+                if type(listed) is not bool:
+                    raise Problem(400, "请指定是否展示任务")
+                with board.db() as db:
+                    if not db.execute("UPDATE tasks SET listed=? WHERE id=?", (listed, task_id)).rowcount:
+                        raise Problem(404, "找不到这条任务")
+                return self.reply(200, {"listed": listed})
             if get and len(path) == 3:
                 after = qs.get("after", [""])[0]
                 if re.fullmatch(r"[0-9]{1,15}", after) and not board.wait(task_id, int(after)):

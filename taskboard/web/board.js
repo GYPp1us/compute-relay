@@ -282,7 +282,69 @@ function hardwareSummary(machine) {
       '</dd></div>').join("") + '</dl>';
 }
 
+const tpsClock = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+});
+const tpsBands = [25, 50, 100, 200];
+
+function renderPeakChart(chart, history, selection, refocus) {
+  if (!history) {
+    chart.innerHTML = '<header><h3>近期 TPS 峰值</h3></header><p class="hint">等待设备上报</p>';
+    return;
+  }
+  const {end, step, values} = history;
+  const start = end - (values.length - 1) * step;
+  const labels = values.map((value, index) => tpsClock.format(new Date((start + index * step) * 1000)) +
+    ' · ' + (value === null ? '无可信样本' : value + ' TPS'));
+  const cells = values.map((value, index) => {
+    const band = value === null ? 0 : 1 + tpsBands.filter(cutoff => value >= cutoff).length;
+    return '<button type="button" tabindex="-1" data-band="' + band + '" data-at="' + (start + index * step) +
+      '" aria-label="' + labels[index] + '" title="' + labels[index] + '"></button>';
+  }).join("");
+  const ranges = ['低于 25 TPS', '25 至 50 TPS', '50 至 100 TPS', '100 至 200 TPS', '200 TPS 及以上'];
+  const swatches = ranges.map((label, index) => '<i data-band="' + (index + 1) + '" title="' + label + '"></i>').join("");
+  chart.innerHTML = '<header><h3>近期 TPS 峰值</h3><span>最近 20 分钟</span></header>' +
+    '<div class="peak-grid" role="group" aria-label="每 20 秒采样，向下再向右按时间排列">' + cells + '</div>' +
+    '<div class="peak-caption"><output></output><span class="peak-legend" aria-label="颜色由浅到深表示峰值递增">低' +
+    swatches + '高</span></div>' +
+    '<small>每格 20 秒 · 前 60 秒峰值 · 灰格无样本</small>';
+  const grid = chart.querySelector(".peak-grid");
+  const buttons = Array.from(grid.children);
+  let currentIndex = values.length - 1;
+  if (selection >= start && selection <= end) currentIndex = (selection - start) / step;
+  function select(index, pin) {
+    buttons[currentIndex].tabIndex = -1;
+    currentIndex = index;
+    const selected = buttons[index];
+    selected.tabIndex = 0;
+    chart.querySelector("output").textContent = labels[index];
+    if (pin) chart.dataset.selected = selected.dataset.at;
+  }
+  select(currentIndex, selection >= start && selection <= end);
+  if (refocus) buttons[currentIndex].focus({preventScroll: true});
+  function inspect(event) {
+    const index = buttons.indexOf(event.target);
+    if (index >= 0) select(index, true);
+  }
+  grid.onfocusin = inspect;
+  grid.onclick = inspect;
+  grid.onpointerover = inspect;
+  grid.onkeydown = event => {
+    const move = {ArrowLeft: -4, ArrowRight: 4, ArrowUp: -1, ArrowDown: 1};
+    let index = currentIndex;
+    if (event.key === "Home") index = 0;
+    else if (event.key === "End") index = buttons.length - 1;
+    else if (Object.hasOwn(move, event.key)) index += move[event.key];
+    else return;
+    event.preventDefault();
+    buttons[Math.max(0, Math.min(index, buttons.length - 1))].focus();
+  };
+}
+
 function renderUsage(usage) {
+  const oldChart = document.querySelector(".peak-chart");
+  const selection = Number(oldChart?.dataset.selected);
+  const refocus = oldChart?.contains(document.activeElement);
   const number = value => Number.isFinite(value) ? compact.format(value) : "—";
   const time = value => usageClock.format(new Date(value * 1000));
   const status = document.querySelector("#usage-status");
@@ -313,9 +375,29 @@ function renderUsage(usage) {
     (hasPeak ? number(usage.peak_tps) : '暂无样本') + '</dd></div>' +
     '<div class="usage-detail"><dt>峰值窗口</dt><dd>最近 ' + (usage?.peak_window_seconds || 60) +
     ' 秒<small title="按可信输出区间计算，排除工具等待">所有设备 · 输出 Token/秒</small></dd></div></dl>' +
+    '<section class="peak-chart" aria-label="近期 TPS 峰值"></section>' +
     '<section class="usage-models" aria-labelledby="usage-models-heading"><header><h3 id="usage-models-heading">模型调用占比</h3>' +
     '<span>前 3 名</span></header>' +
     (models ? '<ol>' + models + '</ol>' : '<p class="hint">等待模型分布上报</p>') + '</section>';
+  renderPeakChart(document.querySelector(".peak-chart"), usage?.peak_history, selection, refocus);
+}
+
+function renderQuotaUsage(sample) {
+  const now = Date.now() / 1000;
+  const stale = sample && now - sample.sampled >= 1200;
+  const heading = '<header><h2>Codex 剩余额度</h2><small>' + (sample ?
+    (stale ? '上报暂缓 · ' : '') + '采样 ' + usageClock.format(new Date(sample.sampled * 1000)) + '（北京时间）' :
+    '等待采样') + '</small></header>';
+  const rows = (sample?.windows || []).map(({minutes, used, reset}) => {
+    const label = minutes === 10080 ? '周额度' : minutes % 60 === 0 ? minutes / 60 + ' 小时额度' : minutes + ' 分钟额度';
+    const expired = Number.isFinite(reset) && reset <= now;
+    const remaining = Math.max(0, Math.min(100, 100 - used));
+    return '<div class="quota-window"><span>' + label + '</span><b>' +
+      (expired ? '等待新周期采样' : remaining + '%') + '</b>' +
+      (expired ? '' : '<progress max="100" value="' + remaining + '" aria-label="' + label + '剩余"></progress>') +
+      (Number.isFinite(reset) ? '<small>' + clock.format(new Date(reset * 1000)) + ' 重置（北京时间）</small>' : '') + '</div>';
+  });
+  document.querySelector("#quota-usage").innerHTML = heading + rows.join("");
 }
 
 function renderOverview(data, owner) {
@@ -555,7 +637,8 @@ async function showDashboard(owner) {
   main.innerHTML = '<div class="dashboard"><header class="dash-hero"><div class="dash-heading"><h1 id="dashboard-title">' +
     (owner ? "调度看板" : "任务看板") + '</h1><p id="dashboard-status" class="sync-status">' +
     '正在同步…</p></div><div id="metrics" class="overview-metrics"></div>' +
-    '<dl id="subscription-summary" aria-label="订阅信息" hidden></dl></header>' +
+    '<dl id="subscription-summary" aria-label="订阅信息" hidden></dl>' +
+    '<section id="quota-usage" aria-label="Codex 剩余额度"></section></header>' +
     '<nav class="dash-links" aria-label="看板区块"><a href="#task-board">任务进度</a><a href="#usage">Codex 用量</a>' +
     '<a href="#devices">算力设备</a>' + (owner ? '<a href="#machine-entry">录入设备</a>' : '') + '</nav>' +
     '<div class="dash-layout"><section class="dash-section" id="task-board" aria-labelledby="tasks-heading">' +
@@ -607,6 +690,7 @@ async function showDashboard(owner) {
     try {
       const data = await json(owner ? "scheduler" : "dashboard");
       applyQuota(data.quota);
+      renderQuotaUsage(data.quota_usage);
       const exhausted = isQuotaExhausted(data.quota);
       if (changed("overview", [data.quota ?? null, data.tasks.map(task => task.state),
         data.machines.map(machine => [machine.state, machine.job_active]), data.working_agents,
